@@ -311,9 +311,11 @@ impl Pkcs8PrivateKey {
       .map_err(anyhow::Error::msg)
       .context("Failed to write private key octet into der")?;
 
-    let pki = pkcs8::PrivateKeyInfo {
+    let pki = pkcs8::PrivateKeyInfoRef {
       algorithm: super::algorithm(pki_kind),
-      private_key: octet_der,
+      private_key: OctetStringRef::new(octet_der)
+        .map_err(anyhow::Error::msg)
+        .context("Failed to wrap private key der into octet")?,
       public_key: None,
     };
 
@@ -452,11 +454,11 @@ impl Pkcs8PrivateKey {
     pki_kind: PkiKind,
     decoded: &[u8],
   ) -> anyhow::Result<[u8; 32]> {
-    let pki = pkcs8::PrivateKeyInfo::from_der(decoded)
+    let pki = pkcs8::PrivateKeyInfoRef::from_der(decoded)
       .map_err(anyhow::Error::msg)
       .context("Failed to parse pki from der")?;
     super::check_algorithm(pki_kind, &pki.algorithm.oid, "Private")?;
-    let octet = OctetStringRef::from_der(pki.private_key)
+    let octet = <&OctetStringRef>::from_der(pki.private_key.as_bytes())
       .map_err(anyhow::Error::msg)
       .context("Failed to get octet string ref from private key")?
       .as_bytes();

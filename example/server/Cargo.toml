@@ -31,7 +31,7 @@ mogh_server.workspace = true
 mogh_supporter = { workspace = true, features = ["server"] }
 mogh_validations.workspace = true
 # EXTERNAL
-sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "derive", "macros"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "derive", "macros"] }
 serde_json.workspace = true
 typeshare.workspace = true
 tracing.workspace = true

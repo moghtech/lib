@@ -40,12 +40,12 @@ fn encode_pkcs8_b64(oid: &str, raw_private_key: &[u8]) -> String {
     der::asn1::OctetStringRef::new(raw_private_key).unwrap();
   let mut buf = [0u8; 128];
   let octet_der = octet.encode_to_slice(&mut buf).unwrap();
-  let pki = pkcs8::PrivateKeyInfo {
+  let pki = pkcs8::PrivateKeyInfoRef {
     algorithm: spki::AlgorithmIdentifier {
       oid: spki::ObjectIdentifier::new_unwrap(oid),
       parameters: None,
     },
-    private_key: octet_der,
+    private_key: der::asn1::OctetStringRef::new(octet_der).unwrap(),
     public_key: None,
   };
   let mut buf = [0u8; 128];
@@ -2044,10 +2044,12 @@ fn pkcs8_v2_private_key_is_normalized_to_v1() {
     let octet = der::asn1::OctetStringRef::new(&raw).unwrap();
     let mut buf = [0u8; 128];
     let octet_der = octet.encode_to_slice(&mut buf).unwrap();
-    let v2 = pkcs8::PrivateKeyInfo {
+    let v2 = pkcs8::PrivateKeyInfoRef {
       algorithm: super::algorithm(kind),
-      private_key: octet_der,
-      public_key: Some(&public_raw),
+      private_key: der::asn1::OctetStringRef::new(octet_der).unwrap(),
+      public_key: Some(
+        der::asn1::BitStringRef::from_bytes(&public_raw).unwrap(),
+      ),
     };
     assert_eq!(v2.version(), pkcs8::Version::V2);
     let mut buf = [0u8; 128];
