@@ -90,6 +90,14 @@ crypto provider the app installed as process default
 of rustls' `ring` and `aws-lc-rs` features end up in the binary (eg together
 with `mogh_auth_server`), where rustls can't pick one by itself.
 
+The server supports the hybrid post quantum key exchange (`X25519MLKEM768`),
+and takes the first key exchange in the client's list which it supports. A
+client which lists the hybrid one first gets it (current browsers do), so its
+traffic recorded today can't be decrypted by a quantum computer later. Other
+clients connect as before. This crate enables rustls' `prefer-post-quantum`
+feature, with which the rustls clients in the same binary list it first too. A
+reverse proxy in front of the app does its own key exchange with the client.
+
 A renewed pair is served without a restart: every
 `ServerConfig::ssl_reload_interval` (default 60 seconds) `serve_app` checks the
 two files, and when either's modification time or size changed, or the

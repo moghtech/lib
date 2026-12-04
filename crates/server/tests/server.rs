@@ -1766,6 +1766,96 @@ async fn serve_app_disconnects_tls_clients_not_sending_headers() {
   handle.shutdown();
 }
 
+/// The key exchange group a TLS client negotiates with the server at
+/// `addr`, offering `groups` in that order (None: the provider's own).
+async fn negotiated_group(
+  addr: std::net::SocketAddr,
+  groups: Option<Vec<&'static dyn rustls::crypto::SupportedKxGroup>>,
+) -> rustls::NamedGroup {
+  tokio::task::spawn_blocking(move || {
+    use std::io::Write as _;
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    if let Some(groups) = groups {
+      provider.kx_groups = groups;
+    }
+    let provider = std::sync::Arc::new(provider);
+    let config =
+      rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(std::sync::Arc::new(
+          AcceptAnyCert(provider),
+        ))
+        .with_no_client_auth();
+    let connection = rustls::ClientConnection::new(
+      std::sync::Arc::new(config),
+      "localhost".try_into().unwrap(),
+    )
+    .unwrap();
+    let socket = std::net::TcpStream::connect(addr).unwrap();
+    socket
+      .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+      .unwrap();
+    let mut stream = rustls::StreamOwned::new(connection, socket);
+    stream.flush().unwrap();
+    while stream.conn.is_handshaking() {
+      stream.conn.complete_io(&mut stream.sock).unwrap();
+    }
+    stream
+      .conn
+      .negotiated_key_exchange_group()
+      .expect("no key exchange group after the handshake")
+      .name()
+  })
+  .await
+  .unwrap()
+}
+
+/// TLS connections use the hybrid post quantum key exchange
+/// (X25519MLKEM768) with every client which lists it first: traffic
+/// recorded today stays unreadable to a quantum computer later.
+///
+/// A server takes the first group in its client's list which it
+/// supports, so the client's order decides. The workspace turns the
+/// default features of rustls off, so its `prefer-post-quantum`
+/// feature is named there: without it the aws-lc-rs provider lists
+/// the hybrid group last, and a client built from these crates
+/// (reqwest shares the provider) got plain X25519 from every server.
+#[tokio::test]
+async fn serve_app_tls_prefers_the_post_quantum_key_exchange() {
+  use rustls::{NamedGroup, crypto::aws_lc_rs::kx_group};
+  // The provider `serve_app` (and a client) uses when the app
+  // installed none: the hybrid group first.
+  let provider = rustls::crypto::aws_lc_rs::default_provider();
+  assert_eq!(
+    provider.kx_groups.first().map(|group| group.name()),
+    Some(NamedGroup::X25519MLKEM768)
+  );
+  let (handle, addr) = serve_with_timeout(true).await;
+  // A client built like the server: the hybrid group.
+  assert_eq!(
+    negotiated_group(addr, None).await,
+    NamedGroup::X25519MLKEM768
+  );
+  // The client's order decides: one which knows the hybrid group
+  // and lists another first gets that one.
+  assert_eq!(
+    negotiated_group(
+      addr,
+      Some(vec![kx_group::X25519, kx_group::X25519MLKEM768])
+    )
+    .await,
+    NamedGroup::X25519
+  );
+  // A client which doesn't know the hybrid group still connects.
+  assert_eq!(
+    negotiated_group(addr, Some(vec![kx_group::X25519])).await,
+    NamedGroup::X25519
+  );
+  handle.shutdown();
+}
+
 /// Serves with a short request body timeout.
 struct BodyTimeoutServer;
 
