@@ -12,7 +12,7 @@ use crate::{ConfigLoader, EnvSource, Result};
 ///
 /// | Variable | Setting | Default |
 /// | --- | --- | --- |
-/// | `<P>CONFIG_PATHS`, or `<P>CONFIG_PATH` | [LoaderSettings::config_paths], a comma separated list | none, see [Self::default_paths] |
+/// | `<P>CONFIG_PATHS`, or `<P>CONFIG_PATH` | [LoaderSettings::config_paths], a comma separated list (the `keys=` names of a `cicada:` path with `+` between them, see below) | none, see [Self::default_paths] |
 /// | `<P>CONFIG_KEYWORDS`, or `<P>CONFIG_KEYWORD` | [LoaderSettings::config_keywords], wildcard patterns, a comma separated list | `*config.*`, see [Self::default_keywords] |
 /// | `<P>MERGE_NESTED_CONFIG` | [LoaderSettings::merge_nested_config] | `true` |
 /// | `<P>EXTEND_CONFIG_ARRAYS` | [LoaderSettings::extend_config_arrays] | `true` |
@@ -38,6 +38,15 @@ use crate::{ConfigLoader, EnvSource, Result};
 /// assert!(settings.merge_nested_config && settings.extend_config_arrays);
 /// # Ok::<(), mogh_config::Error>(())
 /// ```
+///
+/// A comma of `<P>CONFIG_PATHS` ends a path, also inside the query
+/// of a `cicada:` path: write the names of its `keys=` with `+`
+/// between them (`cicada://.env?env=app/prod&keys=DB_PASSWORD+DB_USER`).
+/// A list whose comma cut a `keys=` list is an error naming the
+/// variable ([crate::Error::ParseEnv]): the `cicada:` path ends in
+/// `keys=`, and the entry after the comma is no `cicada:` path and
+/// no file or directory. Without the error the rest of the names
+/// would be skipped as a missing optional path.
 ///
 /// The app builds its [ConfigLoader] from the settings, with its own
 /// include file name. [Self::names] and [Self::alias_names] list the
@@ -80,7 +89,8 @@ pub enum LoaderDebug {
 pub struct LoaderSettings {
   /// `<P>CONFIG_PATHS`: the config files or directories, merged in
   /// order (later ones override earlier ones), the
-  /// [ConfigLoader::paths].
+  /// [ConfigLoader::paths]. A `cicada:` path names its `keys=` with
+  /// `+` between them, see [LoaderEnv].
   pub config_paths: Vec<PathBuf>,
   /// `<P>CONFIG_KEYWORDS`: the files of the config directories which
   /// load, those whose name matches one of these wildcard patterns,
@@ -272,12 +282,83 @@ impl LoaderEnv {
 /// setting it doesn't set is `None`, and takes its default.
 #[derive(serde::Deserialize)]
 struct ReadSettings {
+  #[serde(default, deserialize_with = "config_paths")]
   config_paths: Option<Vec<PathBuf>>,
   config_keywords: Option<Vec<String>>,
   merge_nested_config: Option<bool>,
   extend_config_arrays: Option<bool>,
   config_debug: Option<bool>,
   logging: Option<ReadLogging>,
+}
+
+/// `<P>CONFIG_PATHS`: the comma separated list, refused where its
+/// commas cut a `cicada:` path ([keys_cut]). The error is raised
+/// while the setting is read, so it names the variable that set it
+/// (`<P>CONFIG_PATHS`, `<P>CONFIG_PATH` or a `_FILE` of them).
+fn config_paths<'de, D>(
+  deserializer: D,
+) -> std::result::Result<Option<Vec<PathBuf>>, D::Error>
+where
+  D: serde::Deserializer<'de>,
+{
+  use serde::Deserialize as _;
+  let paths = Option::<Vec<PathBuf>>::deserialize(deserializer)?;
+  if let Some(cut) = paths.as_deref().and_then(keys_cut) {
+    return Err(serde::de::Error::custom(cut));
+  }
+  Ok(paths)
+}
+
+/// Why the list cut a `cicada:` path at a comma of its `keys=`, if it
+/// did. cicada_loader's `keys=` names the secrets of
+/// `cicada://.env?env=app&keys=A+B` with `+` between them, and with
+/// `,` too. A comma separated list makes `cicada://.env?env=app&keys=A,B`
+/// two entries: `cicada://.env?env=app&keys=A`, a path of one name,
+/// and `B`, a local path which does not exist, which the load skips
+/// like any optional path. The application would start without the
+/// secret `B`, and nothing would say why.
+///
+/// Such a cut leaves a `cicada:` entry whose last query parameter
+/// is `keys=` (or `key=`), followed by an entry which is no `cicada:`
+/// path (a secret name has no `:`) and no file or directory. A path
+/// which exists after it is a path of the list: a file of overrides
+/// after the source in Cicada. The check reads the entries as text
+/// and asks the filesystem whether the next one exists, so it works
+/// without the `cicada` feature too.
+fn keys_cut(paths: &[PathBuf]) -> Option<String> {
+  paths.windows(2).find_map(|pair| {
+    let (entry, next) = (&pair[0], &pair[1]);
+    let cut = ends_in_keys(&entry.to_string_lossy())
+      && !crate::load::is_cicada_path(next)
+      && std::fs::metadata(next)
+        .is_err_and(|e| crate::load::is_missing(&e));
+    // Without quotes or backticks: the error message of a setting
+    // read from the environment has those redacted.
+    cut.then(|| {
+      format!(
+        "{} follows the cicada path {} after a comma, and is no file or directory: the comma cut the keys= list of that path. Write the names of keys= with + between them (keys=A+B): a comma separated list cuts a path at each comma",
+        next.display(),
+        entry.display()
+      )
+    })
+  })
+}
+
+/// Whether `entry` is a `cicada:` path whose last query parameter is
+/// `keys=` (or `key=`, its second spelling in cicada_loader).
+fn ends_in_keys(entry: &str) -> bool {
+  let entry = entry.trim();
+  if !entry.starts_with("cicada:") {
+    return false;
+  }
+  let Some((_, query)) = entry.split_once('?') else {
+    return false;
+  };
+  query.rsplit('&').next().is_some_and(|parameter| {
+    parameter
+      .split_once('=')
+      .is_some_and(|(name, _)| matches!(name.trim(), "keys" | "key"))
+  })
 }
 
 /// [LoaderDebug::LoggingLevel].

@@ -341,6 +341,107 @@ fn errors_name_the_variable_and_files_hold_values() {
   std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A comma of the path list ends a path, also inside the query of a
+/// `cicada:` path: `keys=A+B` (cicada_loader's names, `+` between
+/// them) is one entry. A comma which cut a `keys=` list is an error
+/// naming the variable as it was set (plain, app prefixed, singular,
+/// `_FILE`) and `+`: without it, the names after the comma would be
+/// skipped as missing optional paths, and the app would start
+/// without these secrets. A file after a keyed `cicada:` path (its
+/// overrides), another `cicada:` path, and a `keys=` which is not
+/// the last parameter are no cut.
+#[test]
+fn a_comma_which_cuts_a_keys_list_is_an_error() {
+  let keyed = "cicada://.env?env=komodo&keys=A+B";
+  let settings = read(
+    &core("KOMODO_"),
+    &[(
+      "KOMODO_CONFIG_PATHS",
+      format!("/etc/komodo,{keyed}").as_str(),
+    )],
+  )
+  .unwrap();
+  assert_eq!(settings.config_paths, paths(&["/etc/komodo", keyed]));
+
+  let dir = std::env::temp_dir()
+    .join(format!("mogh_config_keys_cut_{}", std::process::id()));
+  std::fs::create_dir_all(&dir).unwrap();
+  let file = dir.join("paths");
+  std::fs::write(&file, "cicada://.env?env=komodo&key=A,B\n")
+    .unwrap();
+  let plain = LoaderEnv::new("");
+  let file_name = file.to_str().unwrap();
+  for (env, variable, value, cut) in [
+    (
+      &plain,
+      "CONFIG_PATHS",
+      "/etc/app,cicada://.env?env=app&keys=DB_PASSWORD,DB_USER",
+      "cicada://.env?env=app&keys=DB_PASSWORD",
+    ),
+    (
+      &core("KOMODO_"),
+      "KOMODO_CONFIG_PATHS",
+      "cicada://.env?env=komodo&keys=A, B,/etc/komodo",
+      "cicada://.env?env=komodo&keys=A",
+    ),
+    // `keys=` before `env=`: the rest of the query follows the
+    // comma.
+    (
+      &core("CICADA_"),
+      "CICADA_CONFIG_PATH",
+      "cicada://.env?keys=A,B&env=app",
+      "cicada://.env?keys=A",
+    ),
+    (
+      &core("KOMODO_"),
+      "KOMODO_CONFIG_PATHS_FILE",
+      file_name,
+      "cicada://.env?env=komodo&key=A",
+    ),
+  ] {
+    let err = read(env, &[(variable, value)]).unwrap_err();
+    let Error::ParseEnv {
+      variable: named,
+      path,
+      message,
+    } = &err
+    else {
+      panic!("{value}: {err:?}");
+    };
+    assert_eq!(named, variable, "{err}");
+    assert_eq!(path, "config_paths", "{err}");
+    assert!(
+      message
+        .contains(&format!("the cicada path {cut} after a comma"))
+        && message.contains("with + between them (keys=A+B)"),
+      "{value}: {message}"
+    );
+  }
+
+  // No cut: overrides in a file after the keyed path, another
+  // cicada path, a keys= which is not the last parameter (followed
+  // by an optional path which is missing here).
+  let overrides = dir.join("overrides.toml");
+  std::fs::write(&overrides, "").unwrap();
+  for value in [
+    format!("{keyed},{}", overrides.display()),
+    String::from(
+      "cicada://.env?env=komodo&keys=A,cicada://komodo/core.config.toml?env=komodo",
+    ),
+    String::from(
+      "cicada://.env?keys=A&env=komodo,/missing/optional.toml",
+    ),
+  ] {
+    let settings = read(
+      &core("KOMODO_"),
+      &[("KOMODO_CONFIG_PATHS", value.as_str())],
+    )
+    .unwrap_or_else(|e| panic!("{value}: {e}"));
+    assert_eq!(settings.config_paths.len(), 2, "{value}");
+  }
+  std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// `read` reads the process environment: the settings `read_vars`
 /// gives it (whatever this test runs with).
 #[test]

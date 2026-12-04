@@ -44,7 +44,10 @@
 //! hands it to the loader as written; the file's name inside Cicada
 //! picks its format here as for a local file. That is blocking
 //! network I/O, to run outside an async runtime (see
-//! [ConfigLoader::load]).
+//! [ConfigLoader::load]). In a comma separated path list
+//! (`CONFIG_PATHS`), a `.env` path names the secrets of its `keys=`
+//! with `+` between them, and a comma which cut a `keys=` list is
+//! an error (see [LoaderEnv]).
 //!
 //! The loader is re-exported as `cicada_loader` with the feature,
 //! so an application reaches its own API (its background, the
@@ -54,7 +57,13 @@
 //! line: two loader versions in one process would each initialize
 //! a device from the same `CICADA_*` environment and key file. A
 //! loader minor (`0.x`) bump ships as a minor release of this
-//! crate, a loader patch as a patch release.
+//! crate, a loader patch as a patch release, and the README names
+//! what each loader version brings. 5.1 carries cicada_loader 0.32:
+//! `keys=` with `+` between the names, the loader's types which
+//! grow are `#[non_exhaustive]` (match a `Loaded` variant with `..`,
+//! `Loaded` and `ExitOnChange` with a `_` arm), and the device signs
+//! its requests with a post-quantum key too (upgrade Cicada before
+//! the application).
 
 use std::{
   ffi::OsString,

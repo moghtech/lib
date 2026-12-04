@@ -177,6 +177,15 @@ else an error), or no variable (the app decides, eg. from a command line
 argument). `names()` and `alias_names()` list the variables, eg. for a test
 that the documented variables are read.
 
+A comma of `<P>CONFIG_PATHS` ends a path, also inside the query of a `cicada:`
+path, so write the names of its `keys=` with `+` between them:
+`CONFIG_PATHS=./defaults.toml,cicada://.env?env=app/prod&keys=DB_PASSWORD+DB_USER`.
+A list whose comma cut a `keys=` list (`keys=DB_PASSWORD,DB_USER`) is
+`Error::ParseEnv` naming the variable: the `cicada:` path ends in `keys=`, and
+the entry after the comma is no `cicada:` path and no file or directory.
+Without the error the names after the comma would be skipped like a missing
+optional path, and the app would start without these secrets.
+
 ```rust
 use std::path::PathBuf;
 
@@ -308,7 +317,7 @@ coercion (`mogh_env_parser::from_str`), so it fills a struct exactly as a
   loader as written, which parses and loads it; the file's name inside Cicada
   picks the format (`config.yaml` as yaml, `.env` as an env file), as for a local
   file. The feature pulls the Cicada client into the build, so it is opt in:
-  `mogh_config = { version = "4", features = ["cicada"] }`.
+  `mogh_config = { version = "5", features = ["cicada"] }`.
   A `cicada:` line in an include file is a source like a `cicada:` path.
   Loading a `cicada:` source is blocking network I/O (reqwest's blocking
   client: the device's key check, onboarding or rotation, then the file), so
@@ -329,7 +338,23 @@ coercion (`mogh_env_parser::from_str`), so it fills a struct exactly as a
   no second dependency to keep in line: two loader versions in one process
   would each initialize a device from the same `CICADA_*` environment and key
   file. A `cicada_loader` minor (`0.x`) bump ships as a `mogh_config` minor
-  release (its notes name the loader's changes), and a loader patch bump as a
-  patch release. The background starts on its own when something needs it: a
-  change hook, `CICADA_EXIT_ON_CHANGE`, `CICADA_KEY_ROTATION_INTERVAL`, or a
-  device key which expires under a max age.
+  release, and a loader patch bump as a patch release. What each loader
+  version brings to an application:
+
+  - 5.1: cicada_loader 0.32. A `.env` path names the secrets of its `keys=`
+    with `+` between them (`keys=DB_PASSWORD+DB_USER`; `,` still parses where
+    no comma separated list cuts it), and a `CONFIG_PATHS` comma which cut a
+    `keys=` list is an error. The loader's types which grow are
+    `#[non_exhaustive]`: match a `Loaded` variant with `..`, `Loaded` and
+    `ExitOnChange` with a `_` arm; `Loaded`, `Change` and `EnvVar` are built by
+    the loader only. The device signs its requests with its Ed25519 key and
+    the post-quantum (ML-DSA-65) key derived from it, which a Cicada from
+    before post-quantum signatures refuses: upgrade Cicada before the
+    application.
+  - 5.0.3 to 5.0.7 took cicada_loader 0.28 to 0.30 as patch releases, before
+    this rule held. 0.30 added the field `keys` to `Loaded::Environments`: a
+    match on it without `..` stops compiling.
+
+  The background starts on its own when something needs it: a change hook,
+  `CICADA_EXIT_ON_CHANGE`, `CICADA_KEY_ROTATION_INTERVAL`, or a device key
+  which expires under a max age.
