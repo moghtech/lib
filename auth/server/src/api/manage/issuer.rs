@@ -499,8 +499,11 @@ mod tests {
   use mogh_auth_client::config::{REDACTED, WorkloadClaim};
 
   use super::*;
-  use crate::provider::{
-    token_exchange::test_tokens::jwks_json, workload::MAX_RULES,
+  use crate::{
+    provider::{
+      token_exchange::test_tokens::jwks_json, workload::MAX_RULES,
+    },
+    test_support::{LoggedEvent, logged_with},
   };
 
   struct TestUser {
@@ -1087,111 +1090,13 @@ mod tests {
     }
   }
 
-  /// An event logged with an `issuer_id`.
-  #[derive(Clone, Debug)]
-  struct IssuerEvent {
-    level: tracing::Level,
-    issuer_id: String,
-    message: String,
-    /// The `url` field, if any.
-    url: Option<String>,
-  }
-
-  /// Records the events logged with an `issuer_id`, by every test.
-  #[derive(Clone, Default)]
-  struct Events(Arc<Mutex<Vec<IssuerEvent>>>);
+  /// The events logged about the issuer, by every test.
+  struct Events;
 
   impl Events {
-    /// The events logged about the issuer. The subscriber is the
-    /// global default: callsites which other tests register while a
-    /// scoped one is set only ask theirs, and would stay off.
-    fn of_issuer(issuer_id: &str) -> Vec<IssuerEvent> {
-      static EVENTS: std::sync::OnceLock<Events> =
-        std::sync::OnceLock::new();
-      let events = EVENTS.get_or_init(|| {
-        let events = Events::default();
-        tracing::subscriber::set_global_default(events.clone())
-          .expect("no other global subscriber in the tests");
-        // Those registered by others while it was set.
-        tracing::callsite::rebuild_interest_cache();
-        events
-      });
-      events
-        .0
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|event| event.issuer_id == issuer_id)
-        .cloned()
-        .collect()
+    fn of_issuer(issuer_id: &str) -> Vec<LoggedEvent> {
+      logged_with("issuer_id", issuer_id)
     }
-  }
-
-  impl tracing::Subscriber for Events {
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-      true
-    }
-    fn new_span(
-      &self,
-      _: &tracing::span::Attributes<'_>,
-    ) -> tracing::span::Id {
-      tracing::span::Id::from_u64(1)
-    }
-    fn record(
-      &self,
-      _: &tracing::span::Id,
-      _: &tracing::span::Record<'_>,
-    ) {
-    }
-    fn record_follows_from(
-      &self,
-      _: &tracing::span::Id,
-      _: &tracing::span::Id,
-    ) {
-    }
-    fn event(&self, event: &tracing::Event<'_>) {
-      #[derive(Default)]
-      struct Fields {
-        issuer_id: Option<String>,
-        message: String,
-        url: Option<String>,
-      }
-      impl tracing::field::Visit for Fields {
-        fn record_str(
-          &mut self,
-          field: &tracing::field::Field,
-          value: &str,
-        ) {
-          match field.name() {
-            "issuer_id" => self.issuer_id = Some(value.to_string()),
-            "url" => self.url = Some(value.to_string()),
-            _ => {}
-          }
-        }
-        fn record_debug(
-          &mut self,
-          field: &tracing::field::Field,
-          value: &dyn std::fmt::Debug,
-        ) {
-          if field.name() == "message" {
-            self.message = format!("{value:?}");
-          }
-        }
-      }
-      let mut fields = Fields::default();
-      event.record(&mut fields);
-      let Some(issuer_id) = fields.issuer_id else {
-        return;
-      };
-      self.0.lock().unwrap().push(IssuerEvent {
-        level: *event.metadata().level(),
-        issuer_id,
-        message: fields.message,
-        url: fields.url,
-      });
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
   }
 
   /// A failed sync fails the request, but the update is stored and
@@ -1221,15 +1126,29 @@ mod tests {
       Some(String::from("user-id")),
     );
 
-    let res = crate::scope_request_context(
+    // Drive the request until its update is being stored, then drop
+    // it. A fixed time before the drop is not enough under load: a
+    // request dropped before the store begins changes nothing, and
+    // then nothing would ever sync.
+    // Boxed, so the drop below drops the request itself (a
+    // `tokio::pin!` would leave only a reference to drop).
+    let mut request = Box::pin(crate::scope_request_context(
       context.clone(),
-      tokio::time::timeout(
-        std::time::Duration::from_millis(50),
-        update_issuer(Arc::new(auth.clone()), &ADMIN, update),
-      ),
-    )
-    .await;
-    assert!(res.is_err(), "the update finished before the drop");
+      update_issuer(Arc::new(auth.clone()), &ADMIN, update),
+    ));
+    let mut polls = 0;
+    while auth.stored.lock().unwrap()[0].enabled {
+      polls += 1;
+      assert!(polls < 2000, "the update was never stored");
+      tokio::select! {
+        biased;
+        res = &mut request => {
+          panic!("the update finished before the drop: {res:?}")
+        }
+        _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+      }
+    }
+    drop(request);
     assert!(auth.synced.lock().unwrap().is_empty());
 
     // It completes all the same (the budget is generous: the store
@@ -2222,7 +2141,7 @@ mod tests {
       };
       assert_eq!(warnings.len(), 1, "{field}: {warnings:?}");
       assert!(warnings[0].message.contains(exposed), "{warnings:?}");
-      let url = warnings[0].url.clone().unwrap();
+      let url = warnings[0].field("url").unwrap();
       assert!(url.starts_with("http://"), "{url}");
       // Listing the stored issuer doesn't repeat it.
       list_issuers(&auth, &ADMIN).await.unwrap();
@@ -2245,7 +2164,7 @@ mod tests {
     }
     let warnings = plain_http_warnings("plain-http-configured");
     assert_eq!(warnings.len(), 1, "{warnings:?}");
-    let url = warnings[0].url.clone().unwrap();
+    let url = warnings[0].field("url").unwrap();
     assert!(!url.contains("hunter2"), "{url}");
     assert!(
       url.starts_with("http://keys.example.com/keys?"),

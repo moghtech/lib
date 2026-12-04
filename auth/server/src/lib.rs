@@ -1,6 +1,9 @@
 use std::{
   net::IpAddr,
-  sync::{Arc, LazyLock},
+  sync::{
+    Arc, LazyLock,
+    atomic::{AtomicU8, Ordering},
+  },
   time::Duration,
 };
 
@@ -8,7 +11,9 @@ use anyhow::{Context as _, anyhow};
 use axum::{extract::Request, http::StatusCode};
 use mogh_auth_client::{
   api::manage::CreateApiKey,
-  config::{ExternalLoginProvider, TrustedIssuer},
+  config::{
+    ExternalLoginProvider, PostQuantumSignatures, TrustedIssuer,
+  },
 };
 use mogh_error::{AddStatusCode, AddStatusCodeError};
 use mogh_rate_limit::RateLimiter;
@@ -89,10 +94,149 @@ pub enum RequestAuthentication {
   /// DANGER ⚠️ the secret needs bcrypt compare with matching
   /// api key's hashed secret to be validated as belonging to a particular client.
   ApiKey { key: String, secret: String },
-  /// The X-API-PUBLIC-KEY of a request signed with a signing key,
-  /// whose X-API-SIGNATURE verified with it.
-  /// DANGER ⚠️ the public key must still be validated as belonging to a particular client.
-  PublicKey(String),
+  /// The keys of a request signed with a signing key, whose
+  /// X-API-SIGNATURE verified with them.
+  /// DANGER ⚠️ the public key must still be validated as belonging to
+  /// a particular client, and the post-quantum key as the one which
+  /// goes with it ([middleware::check_post_quantum_pin]).
+  PublicKey(SignedBy),
+}
+
+/// The keys a signed request proved its sender holds: its signature
+/// verified with them.
+///
+/// The clones of one are the same request: what
+/// [Self::enroll_when_accepted] marks on one, all of them and the
+/// [AcceptedSignature] made of it
+/// ([middleware::accepted_signature]) carry. The mark is not part of
+/// what two are compared by.
+#[derive(Clone)]
+pub struct SignedBy {
+  /// `X-API-PUBLIC-KEY`: the Ed25519 public key (base64 spki der),
+  /// which a signing key is found by.
+  pub public_key: String,
+  /// The fingerprint of the ML-DSA-65 key which signed too
+  /// (`X-API-PQ-PUBLIC-KEY`, see `mogh_pki::pq::PqFingerprint`).
+  /// `None` for a request signed with the Ed25519 key alone.
+  ///
+  /// The signature only says that its sender holds this key as well:
+  /// compare it with the fingerprint kept for the signing key
+  /// ([middleware::check_post_quantum_pin]). Whoever found the
+  /// Ed25519 private key signs with an ML-DSA-65 key of their own.
+  pub post_quantum: Option<String>,
+  /// Whether the request enrolls its signing key once it is
+  /// accepted ([Self::enroll_when_accepted]).
+  enroll: EnrollWhenAccepted,
+}
+
+impl SignedBy {
+  /// The Ed25519 key alone.
+  pub fn ed25519(public_key: impl Into<String>) -> SignedBy {
+    SignedBy::new(public_key, None)
+  }
+
+  /// The Ed25519 public key, and the fingerprint of the ML-DSA-65
+  /// key which signed too (`None` for a request signed with the
+  /// Ed25519 key alone).
+  pub fn new(
+    public_key: impl Into<String>,
+    post_quantum: Option<String>,
+  ) -> SignedBy {
+    SignedBy {
+      public_key: public_key.into(),
+      post_quantum,
+      enroll: EnrollWhenAccepted::default(),
+    }
+  }
+
+  /// Marks the request to enroll its signing key with
+  /// [Self::post_quantum]: the key has no fingerprint stored, and
+  /// takes the first post-quantum key a request proves
+  /// ([middleware::check_post_quantum_pin] returned it).
+  ///
+  /// Nothing is stored here. [middleware::accept_signed_request]
+  /// stores the fingerprint ([AuthImpl::pin_signing_key_post_quantum])
+  /// once the request passed every check and is about to be handled,
+  /// so a request which is refused later (the user's cidr whitelist,
+  /// a disabled user, a replay) enrolls nothing.
+  ///
+  /// [middleware::get_key_user_id] calls it for the key the default
+  /// [AuthImpl::get_signing_key] returned to be enrolled. An app
+  /// which authenticates signed requests without it calls this where
+  /// it found the credential, for the same to happen.
+  pub fn enroll_when_accepted(&self) {
+    self.enroll.set();
+  }
+
+  /// The request enrolls nothing, also where it is accepted and
+  /// marked ([Self::enroll_when_accepted], before or after this): for
+  /// a request which a route answers although its owner's state
+  /// would refuse it elsewhere, eg. the request of a disabled user
+  /// asking who they are. Otherwise whoever holds the Ed25519 key of
+  /// a disabled user's signing key enrolls it with a post-quantum key
+  /// of their own, ahead of the day the user is enabled again.
+  ///
+  /// [middleware::get_user_from_request_authentication] calls it for
+  /// a user who is not enabled
+  /// ([AuthUserImpl::is_enabled][user::AuthUserImpl::is_enabled]). An
+  /// app which loads the user itself does the same.
+  pub fn enroll_nothing(&self) {
+    self.enroll.never();
+  }
+}
+
+/// By the keys alone.
+impl PartialEq for SignedBy {
+  fn eq(&self, other: &Self) -> bool {
+    self.public_key == other.public_key
+      && self.post_quantum == other.post_quantum
+  }
+}
+
+impl Eq for SignedBy {}
+
+impl std::fmt::Debug for SignedBy {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("SignedBy")
+      .field("public_key", &self.public_key)
+      .field("post_quantum", &self.post_quantum)
+      .field("enroll", &self.enroll.is_set())
+      .finish()
+  }
+}
+
+/// Whether a signed request enrolls its signing key with the
+/// post-quantum key it proved, once it is accepted: set where the key
+/// is found ([SignedBy::enroll_when_accepted]), read where the
+/// request is accepted ([middleware::accept_signed_request]). Its
+/// clones share it, so the [SignedBy] an app's hooks are handed and
+/// the [AcceptedSignature] made before them are one request.
+#[derive(Clone, Default)]
+pub(crate) struct EnrollWhenAccepted(Arc<AtomicU8>);
+
+impl EnrollWhenAccepted {
+  const UNSET: u8 = 0;
+  const ENROLL: u8 = 1;
+  const NEVER: u8 = 2;
+
+  /// Unless the request is one which never enrolls ([Self::never]).
+  fn set(&self) {
+    let _ = self.0.compare_exchange(
+      Self::UNSET,
+      Self::ENROLL,
+      Ordering::AcqRel,
+      Ordering::Acquire,
+    );
+  }
+
+  /// The request enrolls nothing, whatever marks it before or after.
+  fn never(&self) {
+    self.0.store(Self::NEVER, Ordering::Release);
+  }
+
+  fn is_set(&self) -> bool {
+    self.0.load(Ordering::Acquire) == Self::ENROLL
+  }
 }
 
 /// The signature of a request signed with a signing key, which
@@ -100,10 +244,17 @@ pub enum RequestAuthentication {
 /// [AuthImpl::accept_signed_request] is called with. Every field is
 /// the header of the request as it was sent (each has one accepted
 /// form), and the signature covers all of them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// [middleware::accepted_signature] makes it of a request. Two are
+/// compared by their fields.
+#[derive(Clone)]
 pub struct AcceptedSignature {
   /// `X-API-PUBLIC-KEY`: the public key of the signing key.
   pub public_key: String,
+  /// The fingerprint of the ML-DSA-65 key the request is signed with
+  /// too (`X-API-PQ-PUBLIC-KEY`), `None` for one signed with the
+  /// Ed25519 key alone. See [SignedBy::post_quantum].
+  pub post_quantum: Option<String>,
   /// `X-API-HOST`: the host of this server the request is signed
   /// for.
   pub host: String,
@@ -111,10 +262,110 @@ pub struct AcceptedSignature {
   /// milliseconds.
   pub timestamp: i64,
   /// `X-API-NONCE`: new for every request, which makes every
-  /// signature unique.
+  /// signed request unique.
   pub nonce: String,
-  /// `X-API-SIGNATURE`.
+  /// `X-API-SIGNATURE`. ⚠️ Not what tells a replay: of the two
+  /// signatures of a hybrid one, whoever broke one algorithm makes
+  /// that half anew, and so another signature of the same request.
+  /// Remember [Self::replay_key].
   pub signature: String,
+  /// Whether the request enrolls its signing key once it is
+  /// accepted, shared with the [SignedBy] it was made of.
+  enroll: EnrollWhenAccepted,
+}
+
+impl AcceptedSignature {
+  /// The signature of a request by its headers, as
+  /// [middleware::accepted_signature] reads them: for an app's tests
+  /// of its [AuthImpl::accept_signed_request]. One made here enrolls
+  /// no signing key.
+  pub fn new(
+    public_key: impl Into<String>,
+    post_quantum: Option<String>,
+    host: impl Into<String>,
+    timestamp: i64,
+    nonce: impl Into<String>,
+    signature: impl Into<String>,
+  ) -> AcceptedSignature {
+    AcceptedSignature {
+      public_key: public_key.into(),
+      post_quantum,
+      host: host.into(),
+      timestamp,
+      nonce: nonce.into(),
+      signature: signature.into(),
+      enroll: EnrollWhenAccepted::default(),
+    }
+  }
+
+  /// The signature of the request `signed_by` verified for, with the
+  /// headers it covers. Carries what [SignedBy::enroll_when_accepted]
+  /// marks, also when that happens after.
+  pub(crate) fn of(
+    signed_by: &SignedBy,
+    host: String,
+    timestamp: i64,
+    nonce: String,
+    signature: String,
+  ) -> AcceptedSignature {
+    AcceptedSignature {
+      public_key: signed_by.public_key.clone(),
+      post_quantum: signed_by.post_quantum.clone(),
+      host,
+      timestamp,
+      nonce,
+      signature,
+      enroll: signed_by.enroll.clone(),
+    }
+  }
+
+  /// What tells this request from every other one the key signed,
+  /// and is the same for every copy of it: the public key, timestamp
+  /// and nonce, which the signature covers. Remember it to refuse a
+  /// replay ([replay::SeenSignatures] does).
+  pub fn replay_key(&self) -> String {
+    format!("{}\n{}\n{}", self.public_key, self.timestamp, self.nonce)
+  }
+
+  /// The public key of the signing key the request enrolls, and the
+  /// fingerprint to enroll it with: for a request marked to
+  /// ([SignedBy::enroll_when_accepted]) which proved a post-quantum
+  /// key.
+  pub(crate) fn enrollment(&self) -> Option<(String, String)> {
+    if !self.enroll.is_set() {
+      return None;
+    }
+    let fingerprint = self.post_quantum.clone()?;
+    Some((self.public_key.clone(), fingerprint))
+  }
+}
+
+/// By the headers alone.
+impl PartialEq for AcceptedSignature {
+  fn eq(&self, other: &Self) -> bool {
+    self.public_key == other.public_key
+      && self.post_quantum == other.post_quantum
+      && self.host == other.host
+      && self.timestamp == other.timestamp
+      && self.nonce == other.nonce
+      && self.signature == other.signature
+  }
+}
+
+impl Eq for AcceptedSignature {}
+
+impl std::fmt::Debug for AcceptedSignature {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("AcceptedSignature")
+      .field("public_key", &self.public_key)
+      .field("post_quantum", &self.post_quantum)
+      .field("host", &self.host)
+      .field("timestamp", &self.timestamp)
+      .field("nonce", &self.nonce)
+      .field("signature", &self.signature)
+      .field("enroll", &self.enroll.is_set())
+      .finish()
+  }
 }
 
 /// A login the auth server completed, see [AuthImpl::record_login].
@@ -1823,6 +2074,28 @@ pub trait AuthImpl: Send + Sync + 'static {
     1_000
   }
 
+  /// Which signed requests are taken without the post-quantum
+  /// signature (see [PostQuantumSignatures] and
+  /// [mogh_auth_client::signature]). Default: an enrolled key (one
+  /// whose ML-DSA-65 fingerprint is stored,
+  /// [StoredSigningKey::post_quantum][api_key::StoredSigningKey::post_quantum])
+  /// has to sign with both keys, one which is not enrolled is taken
+  /// with the Ed25519 signature alone.
+  ///
+  /// The default [Self::get_signing_key] applies it
+  /// ([middleware::check_post_quantum_pin]). A key which is not
+  /// enrolled is by its first request signed with both keys, once
+  /// that request passed every check and is about to be handled
+  /// ([middleware::accept_signed_request],
+  /// [Self::pin_signing_key_post_quantum]). An app with credentials
+  /// of its own which sign requests applies it to those the same
+  /// way.
+  fn signing_key_post_quantum_signatures(
+    &self,
+  ) -> PostQuantumSignatures {
+    PostQuantumSignatures::Enrolled
+  }
+
   /// Called once for every request signed with a signing key, when
   /// its signature verified and its signer authenticated, right
   /// before the request is handled: by
@@ -1831,18 +2104,27 @@ pub trait AuthImpl: Send + Sync + 'static {
   /// management api alike. An error refuses the request, and counts
   /// against [Self::general_rate_limiter]. The default accepts.
   ///
+  /// The server calls it through [middleware::accept_signed_request],
+  /// which enrolls the signing key of a request this accepted
+  /// ([Self::pin_signing_key_post_quantum]): a request refused here
+  /// enrolls nothing. A middleware of the app's own which never
+  /// calls that function never gets here, and never enrolls a key.
+  ///
   /// This is where an app refuses a replay (here, not in
   /// [Self::handle_request_authentication], which the auth management
   /// api doesn't call: a check in both would refuse every request
   /// the second time it sees its signature). The `X-API-NONCE` makes
-  /// every signature unique, and a signature has one accepted form,
-  /// so one seen before is a replay.
+  /// every signed request unique, and the signature covers it with
+  /// the public key and the timestamp, so a request with the three
+  /// seen before is a replay ([AcceptedSignature::replay_key]). Not
+  /// the signature itself: whoever broke one of the two algorithms
+  /// of a hybrid signature makes another one for the same request.
   ///
   /// The body of a request has to arrive by its timestamp plus
   /// [Self::signing_key_timestamp_tolerance_ms] plus
   /// [Self::signed_request_body_timeout], and the request gets here
-  /// a moment after that at the latest. So remember each signature
-  /// ([AcceptedSignature::signature]) until some margin past that
+  /// a moment after that at the latest. So remember each request
+  /// ([AcceptedSignature::replay_key]) until some margin past that
   /// time, and refuse (`401`) one which was seen before, or which
   /// only gets here after the margin: it could be the copy of one
   /// forgotten already. The margin covers the moment it takes to
@@ -1919,6 +2201,17 @@ pub trait AuthImpl: Send + Sync + 'static {
   /// spki der, as requests are matched with). `body` has the name,
   /// expiry and cidr whitelist, as for an api key.
   ///
+  /// `post_quantum` is the fingerprint of the ML-DSA-65 key which
+  /// goes with the public key, when the key was registered with it:
+  /// store it with the key
+  /// ([StoredSigningKey::post_quantum][api_key::StoredSigningKey::post_quantum]),
+  /// the key is enrolled from the start. `None` for a key registered
+  /// by its Ed25519 public key alone, and for one the server
+  /// generated (it is enrolled by the first request signed with both
+  /// keys which the server accepts, so a client which can't make the
+  /// post-quantum signature can use it), unless only enrolled keys
+  /// are taken ([PostQuantumSignatures::Required]).
+  ///
   /// ⚠️ Public keys are not secret, and one given to `CreateSigningKey`
   /// is chosen by the caller. Store them unique across all users (eg.
   /// a unique index), and fail if the key exists: the server refuses
@@ -1932,11 +2225,58 @@ pub trait AuthImpl: Send + Sync + 'static {
     _user_id: String,
     _body: CreateApiKey,
     _public_key: String,
+    _post_quantum: Option<String>,
   ) -> DynFuture<mogh_error::Result<()>> {
     Box::pin(async {
       Err(
         anyhow!("Must implement 'AuthImpl::create_signing_key'.")
           .into(),
+      )
+    })
+  }
+
+  /// Enrolls the signing key with `public_key`: stores `fingerprint`
+  /// (of the ML-DSA-65 key its first request signed with both keys
+  /// proved) as its
+  /// [StoredSigningKey::post_quantum][api_key::StoredSigningKey::post_quantum]
+  /// where it has none, and returns the fingerprint the key has
+  /// after that: `fingerprint`, or the one stored before. `None`
+  /// when no key has the public key (it was deleted since the
+  /// request found it).
+  ///
+  /// ⚠️ One statement, which sets the fingerprint only where none is
+  /// set and returns the stored one (`UPDATE ... SET post_quantum =
+  /// COALESCE(post_quantum, ?) WHERE public_key = ? RETURNING
+  /// post_quantum`), never one which replaces a stored fingerprint,
+  /// nor a read followed by a write. Where the statement can't
+  /// return it (an update which only tells whether it matched), the
+  /// key is read after it. Of two first requests arriving together
+  /// with different post-quantum keys, both then get the fingerprint
+  /// of the one which won, and the other is refused.
+  ///
+  /// [middleware::accept_signed_request] calls it, for a request
+  /// marked to enroll its key ([SignedBy::enroll_when_accepted]:
+  /// [middleware::get_key_user_id] marks the one whose key the
+  /// default [Self::get_signing_key] found without a fingerprint),
+  /// once the request passed every check, [Self::accept_signed_request]
+  /// included. It refuses a request whose fingerprint is not the one
+  /// returned (`401`), and one of a key which is gone. An error fails
+  /// the request (a server error, which counts against nobody).
+  ///
+  /// An app which marks the requests of credentials of its own
+  /// stores the fingerprint for whichever credential has the public
+  /// key.
+  fn pin_signing_key_post_quantum(
+    &self,
+    _public_key: String,
+    _fingerprint: String,
+  ) -> DynFuture<mogh_error::Result<Option<String>>> {
+    Box::pin(async {
+      Err(
+        anyhow!(
+          "Must implement 'AuthImpl::pin_signing_key_post_quantum' (or override 'AuthImpl::get_signing_key')."
+        )
+        .into(),
       )
     })
   }
@@ -1969,25 +2309,73 @@ pub trait AuthImpl: Send + Sync + 'static {
 
   /// Get the signing key ([AuthApiKeyImpl][api_key::AuthApiKeyImpl],
   /// as for an api key) of a request whose signature verified with
-  /// its public key, returning `401 Invalid client credentials` if
-  /// there is none, or it is disabled or expired.
+  /// the keys of `signed_by`, returning `401 Invalid client
+  /// credentials` if there is none, or it is disabled or expired.
   ///
   /// The default finds the key with [Self::find_signing_key] and
   /// authenticates it with [middleware::verify_signing_key], which
   /// refuses a disabled or expired key uncounted by the rate limiter
-  /// (the signature verified: no guess). ⚠️ An override which
-  /// doesn't use it has to refuse disabled and expired keys itself:
-  /// the server checks them nowhere else.
+  /// (the signature verified: no guess). Then it compares the
+  /// ML-DSA-65 key the request is signed with to the fingerprint
+  /// stored for the key ([middleware::check_post_quantum_pin], by
+  /// [Self::signing_key_post_quantum_signatures]), and logs a
+  /// warning for an enrolled key signed with another post-quantum
+  /// key or with none: somebody else may hold its Ed25519 private
+  /// key. A key which has no fingerprint stored is returned to be
+  /// enrolled
+  /// ([enroll_post_quantum][api_key::AuthApiKeyImpl::enroll_post_quantum]),
+  /// and nothing is stored yet: [middleware::get_key_user_id] marks
+  /// the request once the key's cidr whitelist allowed it, and
+  /// [middleware::accept_signed_request] stores the fingerprint
+  /// ([Self::pin_signing_key_post_quantum]) once the request passed
+  /// every check and is about to be handled.
+  ///
+  /// ⚠️ An override has to do the same: the server compares the
+  /// post-quantum key nowhere else, and a key found by its Ed25519
+  /// public key alone is as good as that key against a quantum
+  /// computer. So after [middleware::verify_signing_key] (and what
+  /// else it refuses), it calls [middleware::check_post_quantum_pin]
+  /// with the stored fingerprint and [SignedBy::post_quantum], passes
+  /// its refusal on, and for `Ok(Some(_))` returns a key whose
+  /// [enroll_post_quantum][api_key::AuthApiKeyImpl::enroll_post_quantum]
+  /// is `true` (a struct of the app's own: [api_key::AuthApiKey]
+  /// never is). A [api_key::StoredSigningKey] doesn't convert into
+  /// the returned key for that reason.
   ///
   /// The returned [cidr_whitelist][api_key::AuthApiKeyImpl::cidr_whitelist]
   /// is enforced by [Self::get_user_id_from_request_authentication].
   fn get_signing_key(
     &self,
-    public_key: String,
+    signed_by: SignedBy,
   ) -> DynFuture<mogh_error::Result<BoxAuthApiKey>> {
-    let stored = self.find_signing_key(public_key);
+    let policy = self.signing_key_post_quantum_signatures();
+    let stored = self.find_signing_key(signed_by.public_key.clone());
     Box::pin(async move {
-      middleware::verify_signing_key(stored.await?).map(Into::into)
+      let stored = middleware::verify_signing_key(stored.await?)?;
+      let enroll = middleware::check_post_quantum_pin(
+        policy,
+        stored.post_quantum.as_deref(),
+        signed_by.post_quantum.as_deref(),
+      )
+      .inspect_err(|_| {
+        // A key which is not enrolled is refused for itself
+        // (`required`), not for what the request is signed with.
+        if stored.post_quantum.is_some() {
+          middleware::warn_post_quantum_refusal(
+            &signed_by.public_key,
+            signed_by.post_quantum.as_deref(),
+          );
+        }
+      })?;
+      let key = api_key::AuthApiKey {
+        user_id: stored.user_id,
+        cidr_whitelist: stored.cidr_whitelist,
+      };
+      let key: BoxAuthApiKey = match enroll {
+        Some(_) => Box::new(api_key::EnrollingSigningKey(key)),
+        None => key.into(),
+      };
+      Ok(key)
     })
   }
 
@@ -2109,13 +2497,13 @@ mod tests {
     }
     fn get_signing_key(
       &self,
-      public_key: String,
+      signed_by: SignedBy,
     ) -> DynFuture<mogh_error::Result<BoxAuthApiKey>> {
       let cidr_whitelist = self.cidr_whitelist.clone();
       Box::pin(async move {
         Ok(
           AuthApiKey {
-            user_id: format!("user-of-{public_key}"),
+            user_id: format!("user-of-{}", signed_by.public_key),
             cidr_whitelist,
           }
           .into(),
@@ -2230,8 +2618,9 @@ mod tests {
   {
     let mut auth = TestAuth::new();
     auth.cidr_whitelist = vec!["10.1.2.3".into()];
-    let public_key =
-      || RequestAuthentication::PublicKey("PUBKEY".into());
+    let public_key = || {
+      RequestAuthentication::PublicKey(SignedBy::ed25519("PUBKEY"))
+    };
 
     let user_id = auth
       .get_user_id_from_request_authentication(public_key(), IP)
@@ -2289,9 +2678,9 @@ mod tests {
     }
     fn get_signing_key(
       &self,
-      public_key: String,
+      signed_by: SignedBy,
     ) -> DynFuture<mogh_error::Result<BoxAuthApiKey>> {
-      self.0.get_signing_key(public_key)
+      self.0.get_signing_key(signed_by)
     }
     fn get_user_id_from_request_authentication(
       &self,
@@ -2324,8 +2713,9 @@ mod tests {
       key: "K_abc_K".into(),
       secret: secret.into(),
     };
-    let public_key =
-      || RequestAuthentication::PublicKey("PUBKEY".into());
+    let public_key = || {
+      RequestAuthentication::PublicKey(SignedBy::ed25519("PUBKEY"))
+    };
 
     // The override's own jwt branch.
     let jwt = auth.jwt_provider().encode_sub("user-1").unwrap().jwt;
@@ -2388,7 +2778,28 @@ mod tests {
   struct StoredKeysAuth {
     jwt_provider: JwtProvider,
     api_keys: Vec<(String, api_key::StoredApiKey)>,
-    signing_keys: Vec<(String, api_key::StoredSigningKey)>,
+    signing_keys:
+      Arc<std::sync::Mutex<Vec<(String, api_key::StoredSigningKey)>>>,
+    post_quantum_signatures: PostQuantumSignatures,
+    /// How often a future of
+    /// [AuthImpl::pin_signing_key_post_quantum] ran.
+    pins: Arc<std::sync::atomic::AtomicUsize>,
+  }
+
+  impl StoredKeysAuth {
+    /// The fingerprint stored for the signing key.
+    fn pinned(&self, public_key: &str) -> Option<String> {
+      self
+        .signing_keys
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(stored, _)| stored == public_key)
+        .and_then(|(_, stored)| stored.post_quantum.clone())
+    }
+    fn pins(&self) -> usize {
+      self.pins.load(Ordering::SeqCst)
+    }
   }
 
   impl AuthImpl for StoredKeysAuth {
@@ -2442,10 +2853,40 @@ mod tests {
     > {
       let found = self
         .signing_keys
+        .lock()
+        .unwrap()
         .iter()
         .find(|(stored, _)| *stored == public_key)
         .map(|(_, stored)| stored.clone());
       Box::pin(async move { Ok(found) })
+    }
+    fn signing_key_post_quantum_signatures(
+      &self,
+    ) -> PostQuantumSignatures {
+      self.post_quantum_signatures
+    }
+    fn pin_signing_key_post_quantum(
+      &self,
+      public_key: String,
+      fingerprint: String,
+    ) -> DynFuture<mogh_error::Result<Option<String>>> {
+      let signing_keys = self.signing_keys.clone();
+      let pins = self.pins.clone();
+      // As the hook is to be: sets the fingerprint only where there
+      // is none, in one step, and returns the one the key has after.
+      Box::pin(async move {
+        pins.fetch_add(1, Ordering::SeqCst);
+        Ok(
+          signing_keys
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|(stored, _)| *stored == public_key)
+            .map(|(_, stored)| {
+              stored.post_quantum.get_or_insert(fingerprint).clone()
+            }),
+        )
+      })
     }
   }
 
@@ -2473,7 +2914,12 @@ mod tests {
         enabled,
         expires,
         cidr_whitelist: vec![String::from("10.0.0.0/8")],
+        post_quantum: None,
       }
+    };
+    let enrolled = api_key::StoredSigningKey {
+      post_quantum: Some(String::from("FINGERPRINT")),
+      ..signing_key("enrolled", true, 0)
     };
     let later = now_ms() + 60_000;
     let earlier = now_ms() - 1;
@@ -2488,7 +2934,7 @@ mod tests {
         ),
         (String::from("K_disabled_K"), api_key("disabled", false, 0)),
       ],
-      signing_keys: vec![
+      signing_keys: Arc::new(std::sync::Mutex::new(vec![
         (String::from("never"), signing_key("never", true, 0)),
         (String::from("later"), signing_key("later", true, later)),
         (
@@ -2496,7 +2942,10 @@ mod tests {
           signing_key("expired", true, earlier),
         ),
         (String::from("disabled"), signing_key("disabled", false, 0)),
-      ],
+        (String::from("enrolled"), enrolled),
+      ])),
+      post_quantum_signatures: PostQuantumSignatures::default(),
+      pins: Default::default(),
     }
   }
 
@@ -2605,7 +3054,9 @@ mod tests {
     let auth = stored_keys_auth();
     let get = |public_key: &str| {
       auth.get_user_id_from_request_authentication(
-        RequestAuthentication::PublicKey(public_key.into()),
+        RequestAuthentication::PublicKey(SignedBy::ed25519(
+          public_key,
+        )),
         IP,
       )
     };
@@ -2627,6 +3078,539 @@ mod tests {
       );
       assert_eq!(err.is_uncounted(), !counted, "{public_key}");
     }
+    // Nothing was signed with a post-quantum key: nothing enrolled.
+    assert_eq!(auth.pins(), 0);
+  }
+
+  /// A request signed for `public_key` (and the post-quantum key of
+  /// the fingerprint `post_quantum`) from `ip`, as the middlewares of
+  /// the auth server take it: the signature is read
+  /// ([middleware::accepted_signature]), the signer authenticated
+  /// ([AuthImpl::get_user_id_from_request_authentication]), and the
+  /// request accepted ([middleware::accept_signed_request]). Returns
+  /// the user id.
+  async fn signed_request(
+    auth: &StoredKeysAuth,
+    public_key: &str,
+    post_quantum: Option<&str>,
+    ip: IpAddr,
+  ) -> mogh_error::Result<String> {
+    let (req_auth, accepted) = signed(public_key, post_quantum);
+    let user_id = auth
+      .get_user_id_from_request_authentication(req_auth, ip)
+      .await?;
+    accept(auth, accepted).await?;
+    Ok(user_id)
+  }
+
+  /// The credentials of a signed request, and its signature.
+  fn signed(
+    public_key: &str,
+    post_quantum: Option<&str>,
+  ) -> (RequestAuthentication, AcceptedSignature) {
+    let signed_by =
+      SignedBy::new(public_key, post_quantum.map(String::from));
+    let accepted = AcceptedSignature::of(
+      &signed_by,
+      String::from("example.com"),
+      0,
+      String::from("nonce"),
+      String::from("signature"),
+    );
+    (RequestAuthentication::PublicKey(signed_by), accepted)
+  }
+
+  /// [middleware::accept_signed_request] for a request of its own.
+  async fn accept(
+    auth: &StoredKeysAuth,
+    accepted: AcceptedSignature,
+  ) -> mogh_error::Result<()> {
+    let mut req = Request::new(axum::body::Body::empty());
+    middleware::accept_signed_request(
+      auth,
+      IP,
+      Some(accepted),
+      &mut req,
+    )
+    .await
+  }
+
+  /// The default [AuthImpl::get_signing_key] and the post-quantum key
+  /// of a request: a key which has none stored is enrolled with the
+  /// one its request proved, an enrolled key signs with that one, and
+  /// with both keys unless the app takes the Ed25519 signature alone
+  /// ([PostQuantumSignatures]). Where only enrolled keys are taken,
+  /// none is enrolled by a request.
+  #[tokio::test]
+  async fn test_default_get_signing_key_post_quantum() {
+    use mogh_auth_client::signature::POST_QUANTUM_SIGNATURE_REQUIRED;
+    async fn get(
+      auth: &StoredKeysAuth,
+      public_key: &str,
+      post_quantum: Option<&str>,
+    ) -> mogh_error::Result<String> {
+      signed_request(auth, public_key, post_quantum, IP).await
+    }
+    let refused = |err: mogh_error::Error, starts_with: &str| {
+      assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+      // The signature verified: no guess.
+      assert!(err.is_uncounted());
+      let text = format!("{:#}", err.error);
+      assert!(text.starts_with(starts_with), "{text}");
+    };
+    const ANOTHER_KEY: &str = "Signed with another post-quantum key";
+
+    for policy in [
+      PostQuantumSignatures::Optional,
+      PostQuantumSignatures::Enrolled,
+    ] {
+      let auth = StoredKeysAuth {
+        post_quantum_signatures: policy,
+        ..stored_keys_auth()
+      };
+      // Not enrolled: the Ed25519 signature alone is taken, as often
+      // as it comes.
+      for _ in 0..2 {
+        assert_eq!(get(&auth, "never", None).await.unwrap(), "never");
+      }
+      assert_eq!(auth.pinned("never"), None);
+      assert_eq!(auth.pins(), 0);
+      // Its first request signed with both keys enrolls it.
+      assert_eq!(
+        get(&auth, "never", Some("FIRST")).await.unwrap(),
+        "never"
+      );
+      assert_eq!(auth.pinned("never").as_deref(), Some("FIRST"));
+      assert_eq!(auth.pins(), 1);
+      // From then on that is its key: no other one, and nothing is
+      // stored again.
+      assert_eq!(
+        get(&auth, "never", Some("FIRST")).await.unwrap(),
+        "never"
+      );
+      refused(
+        get(&auth, "never", Some("SECOND")).await.unwrap_err(),
+        ANOTHER_KEY,
+      );
+      assert_eq!(auth.pinned("never").as_deref(), Some("FIRST"));
+      assert_eq!(auth.pins(), 1);
+      // A key enrolled when it was registered.
+      assert_eq!(
+        get(&auth, "enrolled", Some("FINGERPRINT")).await.unwrap(),
+        "enrolled"
+      );
+      refused(
+        get(&auth, "enrolled", Some("OTHER")).await.unwrap_err(),
+        ANOTHER_KEY,
+      );
+      // The Ed25519 signature alone of an enrolled key.
+      for public_key in ["never", "enrolled"] {
+        let res = get(&auth, public_key, None).await;
+        match policy {
+          PostQuantumSignatures::Optional => {
+            assert_eq!(res.unwrap(), public_key)
+          }
+          _ => {
+            refused(res.unwrap_err(), POST_QUANTUM_SIGNATURE_REQUIRED)
+          }
+        }
+      }
+      assert_eq!(auth.pins(), 1);
+      // A key which is disabled, expired or unknown is refused as
+      // such, and never enrolled.
+      for public_key in ["expired", "disabled", "unknown"] {
+        let err =
+          get(&auth, public_key, Some("FIRST")).await.unwrap_err();
+        assert_eq!(
+          format!("{:#}", err.error),
+          "Invalid client credentials"
+        );
+        assert_eq!(auth.pinned(public_key), None);
+      }
+      assert_eq!(auth.pins(), 1);
+      // Nor is a key by a request from an address it isn't taken
+      // from: whoever is refused there leaves nothing behind, and
+      // the key's owner still enrolls it from where it is used.
+      let outside = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 7));
+      let (req_auth, accepted) = signed("later", Some("ELSEWHERE"));
+      let err = auth
+        .get_user_id_from_request_authentication(req_auth, outside)
+        .await
+        .unwrap_err();
+      assert_eq!(err.status, StatusCode::FORBIDDEN);
+      // Not marked either: accepted all the same, it enrolls nothing.
+      assert_eq!(accepted.enrollment(), None);
+      accept(&auth, accepted).await.unwrap();
+      assert_eq!(auth.pinned("later"), None);
+      assert_eq!(auth.pins(), 1);
+      assert_eq!(
+        get(&auth, "later", Some("OWNER")).await.unwrap(),
+        "later"
+      );
+      assert_eq!(auth.pinned("later").as_deref(), Some("OWNER"));
+      assert_eq!(auth.pins(), 2);
+    }
+
+    // Only enrolled keys, signing with both.
+    let auth = StoredKeysAuth {
+      post_quantum_signatures: PostQuantumSignatures::Required,
+      ..stored_keys_auth()
+    };
+    assert_eq!(
+      get(&auth, "enrolled", Some("FINGERPRINT")).await.unwrap(),
+      "enrolled"
+    );
+    refused(
+      get(&auth, "enrolled", Some("OTHER")).await.unwrap_err(),
+      ANOTHER_KEY,
+    );
+    refused(
+      get(&auth, "enrolled", None).await.unwrap_err(),
+      POST_QUANTUM_SIGNATURE_REQUIRED,
+    );
+    refused(
+      get(&auth, "never", None).await.unwrap_err(),
+      POST_QUANTUM_SIGNATURE_REQUIRED,
+    );
+    // Whichever key comes with the first request signed with both:
+    // nothing says it is the key of the owner.
+    refused(
+      get(&auth, "never", Some("FIRST")).await.unwrap_err(),
+      middleware::POST_QUANTUM_KEY_NOT_REGISTERED,
+    );
+    assert_eq!(auth.pinned("never"), None);
+    assert_eq!(auth.pins(), 0);
+  }
+
+  /// Authenticating the signer of a request stores nothing: a key
+  /// which gets enrolled is marked on the request
+  /// ([SignedBy::enroll_when_accepted]), and the fingerprint is
+  /// stored when the request is accepted
+  /// ([middleware::accept_signed_request]). What is checked in
+  /// between (the user's cidr whitelist, the app's own checks, a
+  /// replay) may refuse the request, which then enrolls nothing.
+  #[tokio::test]
+  async fn test_signing_keys_are_enrolled_by_accepted_requests() {
+    let auth = stored_keys_auth();
+    let authenticate = |public_key: &str, post_quantum| {
+      let (req_auth, accepted) = signed(public_key, post_quantum);
+      let user_id =
+        auth.get_user_id_from_request_authentication(req_auth, IP);
+      async move { (user_id.await.unwrap(), accepted) }
+    };
+
+    // The signer authenticated: marked, nothing stored.
+    let (user_id, accepted) =
+      authenticate("never", Some("FIRST")).await;
+    assert_eq!(user_id, "never");
+    assert_eq!(
+      accepted.enrollment(),
+      Some((String::from("never"), String::from("FIRST")))
+    );
+    assert_eq!(auth.pinned("never"), None);
+    assert_eq!(auth.pins(), 0);
+    // The request is refused after that (never accepted): the key
+    // is as it was, and takes its Ed25519 signature alone.
+    drop(accepted);
+    let (_, accepted) = authenticate("never", None).await;
+    // Nothing to enroll it with.
+    assert_eq!(accepted.enrollment(), None);
+    accept(&auth, accepted).await.unwrap();
+    assert_eq!(auth.pinned("never"), None);
+    assert_eq!(auth.pins(), 0);
+
+    // Accepted: stored then.
+    let (_, accepted) = authenticate("never", Some("FIRST")).await;
+    accept(&auth, accepted).await.unwrap();
+    assert_eq!(auth.pinned("never").as_deref(), Some("FIRST"));
+    assert_eq!(auth.pins(), 1);
+    // An enrolled key is not marked again.
+    let (_, accepted) = authenticate("never", Some("FIRST")).await;
+    assert_eq!(accepted.enrollment(), None);
+    let (_, accepted) =
+      authenticate("enrolled", Some("FINGERPRINT")).await;
+    assert_eq!(accepted.enrollment(), None);
+    accept(&auth, accepted).await.unwrap();
+    assert_eq!(auth.pins(), 1);
+  }
+
+  /// Two first requests of a key arriving together, signed with
+  /// different post-quantum keys: both authenticate while the key
+  /// has no fingerprint, the first one accepted enrolls it, and the
+  /// other is refused as a request signed with another post-quantum
+  /// key is from then on, not accepted once. Signed with the same
+  /// key, both are taken.
+  #[tokio::test]
+  async fn test_one_of_two_first_requests_enrolls_the_signing_key() {
+    let auth = stored_keys_auth();
+    let authenticate = |public_key: &str, post_quantum| {
+      let (req_auth, accepted) =
+        signed(public_key, Some(post_quantum));
+      let user_id =
+        auth.get_user_id_from_request_authentication(req_auth, IP);
+      async move {
+        user_id.await.unwrap();
+        accepted
+      }
+    };
+
+    let first = authenticate("never", "FIRST").await;
+    let second = authenticate("never", "SECOND").await;
+    assert!(first.enrollment().is_some());
+    assert!(second.enrollment().is_some());
+    accept(&auth, first).await.unwrap();
+    let err = accept(&auth, second).await.unwrap_err();
+    assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    // As the refusal of the same request once the key is enrolled:
+    // the signature verified, no guess.
+    assert!(err.is_uncounted());
+    let checked = middleware::check_post_quantum_pin(
+      PostQuantumSignatures::Enrolled,
+      Some("FIRST"),
+      Some("SECOND"),
+    )
+    .unwrap_err();
+    assert_eq!(
+      format!("{:#}", err.error),
+      format!("{:#}", checked.error)
+    );
+    assert!(
+      err
+        .error
+        .to_string()
+        .starts_with("Signed with another post-quantum key"),
+      "{:#}",
+      err.error
+    );
+    assert_eq!(auth.pinned("never").as_deref(), Some("FIRST"));
+
+    // The same key twice (two requests of one client).
+    let first = authenticate("later", "SAME").await;
+    let second = authenticate("later", "SAME").await;
+    accept(&auth, first).await.unwrap();
+    accept(&auth, second).await.unwrap();
+    assert_eq!(auth.pinned("later").as_deref(), Some("SAME"));
+    assert_eq!(auth.pins(), 4);
+  }
+
+  /// A signing key deleted between its request being authenticated
+  /// and accepted: the request is refused as one of a key the server
+  /// doesn't know, which counts.
+  #[tokio::test]
+  async fn test_a_request_of_a_deleted_signing_key_is_refused() {
+    let auth = stored_keys_auth();
+    let (req_auth, accepted) = signed("never", Some("FIRST"));
+    auth
+      .get_user_id_from_request_authentication(req_auth, IP)
+      .await
+      .unwrap();
+    auth
+      .signing_keys
+      .lock()
+      .unwrap()
+      .retain(|(public_key, _)| public_key != "never");
+    let err = accept(&auth, accepted).await.unwrap_err();
+    assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    assert!(!err.is_uncounted());
+    let unknown = auth
+      .get_user_id_from_request_authentication(
+        signed("unknown", Some("FIRST")).0,
+        IP,
+      )
+      .await
+      .unwrap_err();
+    assert_eq!(err.error.to_string(), unknown.error.to_string());
+    assert_eq!(err.error.to_string(), "Invalid client credentials");
+    assert_eq!(auth.pins(), 1);
+  }
+
+  /// A request of an enrolled key whose Ed25519 signature verified
+  /// and which is refused for the post-quantum key (signed with
+  /// another one, or with none) is logged, with the public key and
+  /// not the user: somebody else may hold the Ed25519 private key,
+  /// and nothing else shows it. What is taken, and what is refused
+  /// for the key not being enrolled, is not.
+  #[tokio::test]
+  async fn test_post_quantum_refusals_of_enrolled_keys_are_logged() {
+    use crate::test_support::logged_with;
+    // Records from here on.
+    logged_with("public_key", "");
+    let logged = |public_key: &str| {
+      logged_with("public_key", public_key)
+        .into_iter()
+        .map(|event| {
+          assert_eq!(event.level, tracing::Level::WARN);
+          assert_eq!(event.field("user_id"), None);
+          assert!(!event.message.contains("logged-user"));
+          event.message
+        })
+        .collect::<Vec<_>>()
+    };
+    let auth = |policy| {
+      let auth = StoredKeysAuth {
+        post_quantum_signatures: policy,
+        ..stored_keys_auth()
+      };
+      let key =
+        |post_quantum: Option<&str>| api_key::StoredSigningKey {
+          user_id: String::from("logged-user"),
+          enabled: true,
+          expires: 0,
+          cidr_whitelist: Vec::new(),
+          post_quantum: post_quantum.map(String::from),
+        };
+      auth.signing_keys.lock().unwrap().extend([
+        (format!("logged-enrolled-{policy:?}"), key(Some("OWN"))),
+        (format!("logged-new-{policy:?}"), key(None)),
+      ]);
+      auth
+    };
+    const ANOTHER: &str = "Request of an enrolled signing key refused: signed with another post-quantum key";
+    const ALONE: &str = "Request of an enrolled signing key refused: signed with the Ed25519 key alone";
+
+    for policy in [
+      PostQuantumSignatures::Optional,
+      PostQuantumSignatures::Enrolled,
+      PostQuantumSignatures::Required,
+    ] {
+      let auth = auth(policy);
+      let enrolled = format!("logged-enrolled-{policy:?}");
+      let new = format!("logged-new-{policy:?}");
+      let optional = policy == PostQuantumSignatures::Optional;
+      let required = policy == PostQuantumSignatures::Required;
+
+      // Its own post-quantum key: taken.
+      signed_request(&auth, &enrolled, Some("OWN"), IP)
+        .await
+        .unwrap();
+      assert_eq!(logged(&enrolled), [""; 0], "{policy:?}");
+      // Another one.
+      signed_request(&auth, &enrolled, Some("THEIRS"), IP)
+        .await
+        .unwrap_err();
+      assert_eq!(logged(&enrolled), [ANOTHER], "{policy:?}");
+      // The Ed25519 key alone: refused unless the app takes that.
+      let alone = signed_request(&auth, &enrolled, None, IP).await;
+      assert_eq!(alone.is_ok(), optional, "{policy:?}");
+      let expected: &[&str] = if optional {
+        &[ANOTHER]
+      } else {
+        &[ANOTHER, ALONE]
+      };
+      assert_eq!(logged(&enrolled), expected, "{policy:?}");
+
+      // A key which is not enrolled: taken, or refused for that.
+      for post_quantum in [None, Some("FIRST")] {
+        let res = signed_request(&auth, &new, post_quantum, IP).await;
+        assert_eq!(res.is_ok(), !required, "{policy:?}");
+      }
+      assert_eq!(logged(&new), [""; 0], "{policy:?}");
+    }
+
+    // The one of two first requests which doesn't enroll the key.
+    let auth = auth(PostQuantumSignatures::Enrolled);
+    let raced = "logged-raced";
+    auth.signing_keys.lock().unwrap().push((
+      String::from(raced),
+      api_key::StoredSigningKey {
+        user_id: String::from("logged-user"),
+        enabled: true,
+        expires: 0,
+        cidr_whitelist: Vec::new(),
+        post_quantum: None,
+      },
+    ));
+    let mut requests = Vec::new();
+    for post_quantum in ["FIRST", "SECOND"] {
+      let (req_auth, accepted) = signed(raced, Some(post_quantum));
+      auth
+        .get_user_id_from_request_authentication(req_auth, IP)
+        .await
+        .unwrap();
+      requests.push(accepted);
+    }
+    let second = requests.pop().unwrap();
+    accept(&auth, requests.pop().unwrap()).await.unwrap();
+    assert_eq!(logged(raced), [""; 0]);
+    accept(&auth, second).await.unwrap_err();
+    assert_eq!(logged(raced), [ANOTHER]);
+  }
+
+  /// The mark of a request which enrolls its key is shared by the
+  /// clones of its [SignedBy] and [RequestAuthentication], and by
+  /// the [AcceptedSignature] made of it before or after: an app's
+  /// hook is handed one of them, the middleware keeps another. It is
+  /// not what two are compared by.
+  #[test]
+  fn test_the_enrollment_mark_is_shared_by_clones() {
+    let signed_by = SignedBy::new("KEY", Some(String::from("PQ")));
+    let before = AcceptedSignature::of(
+      &signed_by,
+      String::from("example.com"),
+      0,
+      String::from("nonce"),
+      String::from("signature"),
+    );
+    let req_auth =
+      RequestAuthentication::PublicKey(signed_by.clone());
+    let cloned = req_auth.clone();
+    assert_eq!(before.enrollment(), None);
+    assert!(format!("{signed_by:?}").contains("enroll: false"));
+    assert!(format!("{before:?}").contains("enroll: false"));
+
+    // Marked on the clone of a clone, as a hook's would be.
+    let RequestAuthentication::PublicKey(handed) = cloned else {
+      unreachable!()
+    };
+    handed.clone().enroll_when_accepted();
+
+    let enrollment = Some((String::from("KEY"), String::from("PQ")));
+    assert_eq!(before.enrollment(), enrollment);
+    assert_eq!(before.clone().enrollment(), enrollment);
+    for marked in [&signed_by, &handed] {
+      assert!(marked.enroll.is_set());
+      assert!(format!("{marked:?}").contains("enroll: true"));
+    }
+    let RequestAuthentication::PublicKey(kept) = &req_auth else {
+      unreachable!()
+    };
+    assert!(kept.enroll.is_set());
+    let after = AcceptedSignature::of(
+      &signed_by,
+      String::from("example.com"),
+      0,
+      String::from("nonce"),
+      String::from("signature"),
+    );
+    assert_eq!(after.enrollment(), enrollment);
+    assert!(format!("{after:?}").contains("enroll: true"));
+
+    // Another request of the same keys is not marked, and equal.
+    let other = SignedBy::new("KEY", Some(String::from("PQ")));
+    assert!(!other.enroll.is_set());
+    assert_eq!(other, signed_by);
+    let unmarked = AcceptedSignature::new(
+      "KEY",
+      Some(String::from("PQ")),
+      "example.com",
+      0,
+      "nonce",
+      "signature",
+    );
+    assert_eq!(unmarked.enrollment(), None);
+    assert_eq!(unmarked, after);
+    // A request signed with the Ed25519 key alone has nothing to
+    // enroll a key with, marked or not.
+    let ed25519 = SignedBy::ed25519("KEY");
+    ed25519.enroll_when_accepted();
+    let accepted = AcceptedSignature::of(
+      &ed25519,
+      String::from("example.com"),
+      0,
+      String::from("nonce"),
+      String::from("signature"),
+    );
+    assert_eq!(accepted.enrollment(), None);
   }
 
   #[tokio::test]
@@ -2635,7 +3619,7 @@ mod tests {
     let auth = TestAuth::new();
     let user_id = auth
       .get_user_id_from_request_authentication(
-        RequestAuthentication::PublicKey("PUBKEY".into()),
+        RequestAuthentication::PublicKey(SignedBy::ed25519("PUBKEY")),
         "8.8.8.8".parse().unwrap(),
       )
       .await

@@ -1,21 +1,21 @@
 [package]
 name = "mogh_auth_server"
 description = "Implements the Mogh Auth Server embedded API."
-version = "11.1.1"
+version = "12.0.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
 # LOCAL
-mogh_auth_client = { workspace = true, features = ["utoipa"] }
+mogh_auth_client = { workspace = true, features = ["utoipa", "pki"] }
 mogh_error = { workspace = true, features = ["utoipa"] }
 mogh_validations.workspace = true
 mogh_request_ip.workspace = true
 mogh_logger.workspace = true
 mogh_rate_limit.workspace = true
 mogh_resolver.workspace = true
-mogh_pki.workspace = true
+mogh_pki = { workspace = true, features = ["hybrid"] }
 # EXTERNAL
 tower-sessions.workspace = true
 tokio.workspace = true

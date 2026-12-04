@@ -29,6 +29,27 @@ pub trait AuthApiKeyImpl: Send + Sync + 'static {
   fn cidr_whitelist(&self) -> &[String] {
     &[]
   }
+
+  /// Whether the signing key gets enrolled with the post-quantum key
+  /// its request was signed with too: it has none stored, and the
+  /// app takes the first one it proves
+  /// ([check_post_quantum_pin][crate::middleware::check_post_quantum_pin]).
+  /// The key the default
+  /// [AuthImpl::get_signing_key][crate::AuthImpl::get_signing_key]
+  /// returns says so. Nothing is stored for it then:
+  /// [get_key_user_id][crate::middleware::get_key_user_id] marks the
+  /// request once its ip passed [Self::cidr_whitelist]
+  /// ([SignedBy::enroll_when_accepted][crate::SignedBy::enroll_when_accepted]),
+  /// and the fingerprint is stored
+  /// ([AuthImpl::pin_signing_key_post_quantum][crate::AuthImpl::pin_signing_key_post_quantum])
+  /// when the request passed every other check too and is about to
+  /// be handled
+  /// ([accept_signed_request][crate::middleware::accept_signed_request]).
+  /// A request which is refused enrolls nothing. Never for an api
+  /// key.
+  fn enroll_post_quantum(&self) -> bool {
+    false
+  }
 }
 
 /// An api key or signing key, see [AuthApiKeyImpl].
@@ -114,6 +135,20 @@ pub struct StoredSigningKey {
   pub expires: u64,
   /// See [AuthApiKeyImpl::cidr_whitelist].
   pub cidr_whitelist: Vec<String>,
+  /// The fingerprint of the ML-DSA-65 key which goes with the public
+  /// key, as stored: the key is enrolled, and a request it signs has
+  /// to be signed with that key too
+  /// ([check_post_quantum_pin][crate::middleware::check_post_quantum_pin]).
+  /// `None` for a key which is not enrolled yet. Set from
+  /// [AuthImpl::create_signing_key][crate::AuthImpl::create_signing_key]
+  /// or
+  /// [AuthImpl::pin_signing_key_post_quantum][crate::AuthImpl::pin_signing_key_post_quantum].
+  ///
+  /// ⚠️ Compare it with what the request is signed with before the
+  /// key is returned from
+  /// [AuthImpl::get_signing_key][crate::AuthImpl::get_signing_key]:
+  /// a stored key doesn't convert into that one.
+  pub post_quantum: Option<String>,
 }
 
 impl From<StoredApiKey> for BoxAuthApiKey {
@@ -126,13 +161,21 @@ impl From<StoredApiKey> for BoxAuthApiKey {
   }
 }
 
-impl From<StoredSigningKey> for BoxAuthApiKey {
-  fn from(stored: StoredSigningKey) -> Self {
-    AuthApiKey {
-      user_id: stored.user_id,
-      cidr_whitelist: stored.cidr_whitelist,
-    }
-    .into()
+/// The signing key of a request which proved a post-quantum key the
+/// key has none stored for, as the default
+/// [AuthImpl::get_signing_key][crate::AuthImpl::get_signing_key]
+/// returns it: [AuthApiKeyImpl::enroll_post_quantum].
+pub(crate) struct EnrollingSigningKey(pub(crate) AuthApiKey);
+
+impl AuthApiKeyImpl for EnrollingSigningKey {
+  fn user_id(&self) -> &str {
+    &self.0.user_id
+  }
+  fn cidr_whitelist(&self) -> &[String] {
+    &self.0.cidr_whitelist
+  }
+  fn enroll_post_quantum(&self) -> bool {
+    true
   }
 }
 

@@ -418,8 +418,11 @@ impl mogh_auth_server::AuthImpl for AppAuthImpl {
 
   // signing keys: signing_keys_enabled (and extra_hosts, for more hosts
   // than `host`), create_signing_key (public keys unique across all
-  // users), find_signing_key (disabled and expired keys too, as
-  // find_api_key), delete_signing_key
+  // users, stored with the post-quantum fingerprint it is given),
+  // find_signing_key (disabled and expired keys too, as find_api_key,
+  // with the stored fingerprint), pin_signing_key_post_quantum (sets
+  // the fingerprint of a key which has none, and returns the one the
+  // key has after), delete_signing_key
 }
 ```
 
@@ -451,7 +454,10 @@ finds the key, authenticates it with `middleware::verify_api_key` /
 `middleware::verify_signing_key` (which refuse disabled and expired keys, and
 verify the secret), then refuses what it refuses with the same `401`. ⚠️ An
 override which doesn't use them checks the secret, `enabled` and the expiry
-itself, the server checks them nowhere else.
+itself, the server checks them nowhere else. An override of `get_signing_key`
+also compares the post-quantum key the request is signed with
+([Post-quantum signatures](#post-quantum-signatures)): a `StoredSigningKey`
+doesn't convert into the key it returns.
 
 An app which mints api keys outside the management api (eg. a CLI writing one
 to the app's database directly) makes them with
@@ -1028,14 +1034,39 @@ Where a proxy in front of the server changes the path (it strips a prefix),
 sign the path the server receives: `signed_request_headers` takes the host
 (`url_host` of the address) and the path and query on their own.
 
-- A signed request carries five headers: `X-API-PUBLIC-KEY` (the public key of
-  the signing key, base64 spki der), `X-API-HOST` (the host the request is
-  signed for), `X-API-TIMESTAMP` (unix milliseconds), `X-API-NONCE` (a random
-  value of 16 to 64 characters of `A-Z a-z 0-9 - _`, new for every request) and
-  `X-API-SIGNATURE` (the base64 of the 64 byte Ed25519 signature). Each has one
-  form the server accepts and is given once (the timestamp in plain digits, the
-  public key as it is stored), so a request has one spelling.
-- The signature is over these lines, joined by `\n` without a trailing one:
+- A signed request carries six headers: `X-API-PUBLIC-KEY` (the public key of
+  the signing key, base64 spki der), `X-API-PQ-PUBLIC-KEY` (the ML-DSA-65
+  public key which goes with it, base64 spki der: 2632 characters),
+  `X-API-HOST` (the host the request is signed for), `X-API-TIMESTAMP` (unix
+  milliseconds), `X-API-NONCE` (a random value of 16 to 64 characters of
+  `A-Z a-z 0-9 - _`, new for every request) and `X-API-SIGNATURE` (the base64
+  of the 64 byte Ed25519 signature followed by the 3309 byte ML-DSA-65
+  signature: 4500 characters). Each has one form the server accepts and is
+  given once (the timestamp in plain digits, the public keys as they are
+  stored), so a request has one spelling. A request signed with the Ed25519
+  key alone carries five: no `X-API-PQ-PUBLIC-KEY`, and the base64 of the 64
+  byte signature. Which keys may still sign that way:
+  [Post-quantum signatures](#post-quantum-signatures).
+- The two signatures are each over these lines, joined by `\n` without a
+  trailing one:
+
+  ```text
+  MOGH2-ED25519-MLDSA65
+  {public key}
+  {post-quantum fingerprint}
+  {host}
+  {method}
+  {path_and_query}
+  {timestamp}
+  {nonce}
+  {sha256(body) hex}
+  ```
+
+  The public key is the value of `X-API-PUBLIC-KEY`, and the fingerprint the
+  base64 of the sha256 of the ML-DSA-65 public key (the spki der
+  `X-API-PQ-PUBLIC-KEY` encodes): each signature covers both keys, so neither
+  is good next to another key. The signature of the Ed25519 key alone is
+  over the lines from the host on, below another first line:
 
   ```text
   MOGH1-ED25519
@@ -1047,6 +1078,9 @@ sign the path the server receives: `signed_request_headers` takes the host
   {sha256(body) hex}
   ```
 
+  Which of the two a request is signed with is said by `X-API-PQ-PUBLIC-KEY`
+  alone, and no signature of the one verifies as the other, in whole or in
+  part. The rest is the same for both,
   eg. `example.com`, `GET`, `/api/notes?page=2`, `1718000000000`,
   `0123456789abcdef0123456789abcdef`, `e3b0c442...b855` (no body): the host
   the request is made for (the value of `X-API-HOST`), the method as it is
@@ -1100,7 +1134,7 @@ sign the path the server receives: `signed_request_headers` takes the host
   router's `DefaultBodyLimit` (a layer outside of the auth middleware). A signed
   request which can't verify, found out before (signing keys are not enabled,
   the timestamp is outside the tolerance, the host is none of the server's, or
-  one of the five headers is missing, given twice or malformed), is refused
+  one of the headers is missing, given twice or malformed), is refused
   with `401` without its body being read, and so is a client the general rate
   limiter has locked out, with `429`. Anybody can send well formed headers, so
   the body of any other signed request is read (up to the limit), even when its
@@ -1130,11 +1164,19 @@ sign the path the server receives: `signed_request_headers` takes the host
   is handled, on the app's routes behind `authenticate_request` and on the
   auth management api alike (so there, not in `handle_request_authentication`,
   which the management api doesn't call). What it refuses counts against the
-  general rate limiter. The nonce makes every signature unique, and a
-  signature has one accepted form (canonical base64 of a canonical signature),
-  so one seen before is a replay. A request's body has to arrive by its
+  general rate limiter. The server calls it through
+  `middleware::accept_signed_request`, which then enrolls the signing key of
+  the request where it is the first one the key signed with both keys
+  ([Post-quantum signatures](#post-quantum-signatures)): a request the hook
+  refuses enrolls nothing. The nonce makes every signed request unique: a key
+  signs one request with a given timestamp and nonce, so a second one is a
+  replay. Tell a request by that (`AcceptedSignature::replay_key`: its public
+  key, timestamp and nonce, which the signature covers), not by its
+  signature: a hybrid signature is two signatures, and whoever broke one of
+  the two algorithms makes that half anew, which is a signature nobody has
+  seen for the same request. A request's body has to arrive by its
   `X-API-TIMESTAMP` plus the tolerance plus the body timeout, and the request
-  gets to the hook a moment after that at the latest: remember each signature
+  gets to the hook a moment after that at the latest: remember each request
   until a margin past that time, and refuse one seen before, or one which only
   gets there after the margin (it could be the copy of one forgotten
   already). The margin covers the moment it takes to authenticate the signer,
@@ -1144,14 +1186,21 @@ sign the path the server receives: `signed_request_headers` takes the host
   does) uses the management api's sequence: `middleware::authenticate_user`
   (the signed body, the credentials, the user and the cidr whitelists, in
   that order), its own policy on the user, then `Authenticated::finish`, which
-  hands the signature to the hook and attaches `UserExtractor` /
-  `AuthenticatedAt` for the handlers.
+  accepts the signed request (`middleware::accept_signed_request`: the hook,
+  then the enrollment) and attaches `UserExtractor` / `AuthenticatedAt` for
+  the handlers. A middleware built on
+  `middleware::extract_request_authentication_rate_limited` calls
+  `middleware::accept_signed_request` itself, with the
+  `middleware::accepted_signature` of the credentials it extracted, once the
+  signer authenticated and its own checks passed. ⚠️ One which never does
+  never asks the hook, and its requests never enroll a signing key.
 
   An app running one instance uses the store of the `replay` module,
-  `SeenSignatures`: it keeps a digest of each signature in memory for the
-  tolerance plus the body timeout (plus a second), both read from the app's
-  own `AuthImpl` on every check so they can't drift apart, refuses a
-  signature it has seen (`401 Invalid client credentials`) and one which only
+  `SeenSignatures`: it keeps a digest of each request (its `replay_key`) in
+  memory for the tolerance plus the body timeout (plus a second), both read
+  from the app's own `AuthImpl` on every check so they can't drift apart,
+  refuses a request it has seen (`401 Invalid client credentials`) and one
+  which only
   gets there past that window (`401` `SIGNED_AT_ANOTHER_TIME`: the client
   signs anew). A replay reaching another instance, or arriving right after a
   restart, isn't refused: TLS stays the primary protection. Its size follows
@@ -1176,7 +1225,7 @@ sign the path the server receives: `signed_request_headers` takes the host
     .context("Invalid 'signed_request_timestamp_tolerance_ms' config")?;
   ```
 
-  Several instances keep the signatures in a store they share instead:
+  Several instances keep the requests in a store they share instead:
 
   ```rust
   fn accept_signed_request(
@@ -1184,14 +1233,15 @@ sign the path the server receives: `signed_request_headers` takes the host
     accepted: AcceptedSignature,
   ) -> DynFuture<mogh_error::Result<()>> {
     Box::pin(async move {
-      // accepted.signature, accepted.timestamp (unix ms), and the
-      // public_key, host and nonce of the request.
+      // accepted.replay_key() (the public_key, timestamp and nonce),
+      // accepted.timestamp (unix ms), and the host, post-quantum
+      // fingerprint and signature of the request.
       let keep_until = accepted.timestamp
         + TOLERANCE_MS
         + BODY_TIMEOUT_MS
         + MARGIN_MS;
       if now_ms() > keep_until
-        || !seen_signatures().insert_new(accepted.signature, keep_until).await?
+        || !seen_requests().insert_new(accepted.replay_key(), keep_until).await?
       {
         return Err(
           anyhow!("Invalid client credentials")
@@ -1211,7 +1261,9 @@ sign the path the server receives: `signed_request_headers` takes the host
 - A public key given to `CreateSigningKey` can be base64 or pem
   (`openssl pkey -pubout`), anything else is refused, and so is one already
   stored (`409 Conflict`). It must be an Ed25519 key
-  (`openssl genpkey -algorithm ed25519`). ⚠️ Public keys are not secret: store
+  (`openssl genpkey -algorithm ed25519`). It can be followed by the
+  fingerprint of its ML-DSA-65 key (`<public key>.<fingerprint>`), see
+  [Post-quantum signatures](#post-quantum-signatures). ⚠️ Public keys are not secret: store
   them unique across all users (eg. a unique index), which also covers two
   requests racing.
 - The default `get_signing_key` refuses a disabled or expired signing key
@@ -1222,6 +1274,158 @@ sign the path the server receives: `signed_request_headers` takes the host
   could never be deleted), and only its `404` counts as "not stored" for
   `CreateSigningKey`.
 - Invalid signatures count against the general rate limiter.
+
+#### Post-quantum signatures
+
+An Ed25519 public key is all a large enough quantum computer needs to find
+the private key, and with it to sign as the client. So every signing key has
+a second key, an ML-DSA-65 key (FIPS 204) derived from the same private key
+(`mogh_pki::pq`: nothing new to store or hand out on the client), and a client
+signs each request with both (`SignatureScheme::Hybrid`: the default of the
+rust client, and of the TypeScript client where the runtime has ML-DSA). A
+request is then only as forgeable as the stronger of the two.
+
+The server verifies both signatures, which says the sender holds both private
+keys, and compares the ML-DSA-65 key with the one it keeps for the signing
+key: its fingerprint, `StoredSigningKey::post_quantum`. A key is **enrolled**
+once one is stored:
+
+- from `CreateSigningKey`, when the public key is given with the fingerprint
+  (`<public key>.<fingerprint>`, as the `mogh_pki` key CLI prints a public
+  key): `AuthImpl::create_signing_key` gets it as `post_quantum`;
+- otherwise by the first request the key signs with both keys which the
+  server accepts: one which passed every check and is about to be handled.
+  Nothing breaks the Ed25519 half of that request today, which is what the
+  first use rests on.
+
+A request which is refused enrolls nothing, whatever refuses it: the cidr
+whitelist of the key or of its user, the app (a disabled user), a replay. So
+whoever holds the Ed25519 private key of a key which is not enrolled can't
+enroll a post-quantum key of their own from where the key isn't taken, and
+lock its owner out. The order:
+
+1. The default `get_signing_key` finds the key without a fingerprint, and
+   returns it to be enrolled (`AuthApiKeyImpl::enroll_post_quantum`).
+2. `middleware::get_key_user_id` (the default
+   `get_user_id_from_request_authentication`) checks the key's cidr whitelist
+   and marks the request (`SignedBy::enroll_when_accepted`). Nothing is
+   stored.
+3. The user's cidr whitelist, the app's `handle_request_authentication` (or
+   the policy of the middleware), and `AuthImpl::accept_signed_request` each
+   get to refuse the request.
+4. `middleware::accept_signed_request` stores the fingerprint
+   (`AuthImpl::pin_signing_key_post_quantum`) and compares the one the key
+   has after that with the request's.
+
+Nor does the request of a disabled user enroll a key where a route answers it
+all the same (eg. who they are): `middleware::get_user_from_request_authentication`
+marks it to enroll nothing (`SignedBy::enroll_nothing`), which an app loading
+the user itself does too.
+
+`AuthImpl::signing_key_post_quantum_signatures` says which requests are taken
+(`mogh_auth_client::config::PostQuantumSignatures`, made to be a field of the
+app's config):
+
+| | a key which is not enrolled | an enrolled key |
+| --- | --- | --- |
+| `optional` | either signature, both enroll it | either signature |
+| `enrolled` (the default) | either signature, both enroll it | both |
+| `required` | refused | both |
+
+- Whatever it says, a request signed with another ML-DSA-65 key than the
+  enrolled one is refused: it is what whoever found the Ed25519 private key
+  sends.
+- `enrolled` asks nothing of a client which can't make the second signature,
+  and protects every key whose client can from its first request on.
+  `optional` is for a transition in which a key is used by both kinds of
+  client. `required` is the end state, for once the keys in use are enrolled:
+  nothing is left the Ed25519 key alone is good for, so a key which is not
+  enrolled is refused whatever it signs with (its first request with both
+  signatures would enroll whichever ML-DSA-65 key came with it),
+  `CreateSigningKey` refuses a public key without its fingerprint (`400`), and
+  a key the server generates is stored with it.
+- A key the server generates (`CreateSigningKey` without a public key) is
+  otherwise stored without, and enrolled by its first request like any
+  other: its private key also works in a client which signs with the Ed25519
+  key alone, for as long as it is only used there. ⚠️ Its private key (the
+  Ed25519 seed its ML-DSA-65 key is derived from) travels in the create
+  response, so it is as secret as the connection which delivered it: a key
+  which should hold against a quantum computer is made on the client and
+  registered as `<public key>.<fingerprint>`.
+- The refusals are `401`, uncounted by the rate limiter (the signature
+  verified: no guess). One for a missing post-quantum signature starts with
+  `signature::POST_QUANTUM_SIGNATURE_REQUIRED`, so a client can tell it from a
+  key the server doesn't know: the key is fine, the client has to sign with
+  both.
+- Store the fingerprint next to the public key (a nullable column). ⚠️
+  `pin_signing_key_post_quantum` sets it only where none is stored and
+  returns the one the key has after that, in one statement (`UPDATE ... SET
+  post_quantum = COALESCE(post_quantum, ?) WHERE public_key = ? RETURNING
+  post_quantum`), never replacing one, `None` when no key has the public key.
+  Where the statement can't return it (an update which only tells whether it
+  matched), the key is read after it.
+  Of two first requests arriving together with different ML-DSA-65 keys one
+  wins, and the other is refused then and there (`401`, as from then on),
+  not accepted once: the server compares the returned fingerprint with the
+  request's. A key deleted in between (`None`) is refused as one the server
+  doesn't know. Its default is an error: an app with signing keys implements
+  it. To take an enrollment back (the key moved to a client which can't sign
+  with both), its owner deletes the key and creates it again.
+- The default `get_signing_key` logs a warning (with the public key) for a
+  request of an enrolled key which is signed with another ML-DSA-65 key, or
+  with none where that is refused: its Ed25519 signature verified, so
+  somebody else may hold the Ed25519 private key (or a client of the key's
+  owner signs without the post-quantum key).
+- An override of `get_signing_key` compares the keys itself, with
+  `middleware::check_post_quantum_pin(policy, stored, proved)`: the server
+  does it nowhere else. For `Ok(Some(_))` it returns a key whose
+  `AuthApiKeyImpl::enroll_post_quantum` is `true` (a struct of the app's own),
+  and the server enrolls it as above. An app with credentials of its own
+  which sign requests (devices, enrollment keys) finds them by the
+  `SignedBy::public_key` of `RequestAuthentication::PublicKey` and calls the
+  same function with their stored fingerprint and `SignedBy::post_quantum`:
+  `Ok(Some(fingerprint))` is the fingerprint to enroll the credential with,
+  once the request passed every other check. `SignedBy::enroll_when_accepted`
+  on the request's `SignedBy` has the server do that when the request is
+  accepted: `pin_signing_key_post_quantum` then stores the fingerprint for
+  whichever credential has the public key.
+- It costs about 7 KB of headers per request (the two long ones), and a
+  fraction of a millisecond to sign and to verify. A proxy in front of the
+  server which caps a header below 8 KB has to allow more.
+- What it doesn't cover: a request is as confidential as its TLS connection,
+  and a jwt, an api key or a passkey is what it was before.
+
+Since 12.0 requests are signed with both keys
+([Post-quantum signatures](#post-quantum-signatures)). The signatures of 11.x
+clients still verify (until their key is enrolled by a 12 client), but a 12
+client needs a 12 server: its six headers are refused by an 11.x server with
+`401`. Upgrade the server first, or have the client sign with
+`SignatureScheme::Ed25519` until then.
+- `RequestAuthentication::PublicKey` holds a `SignedBy` (the public key, and
+  the fingerprint of the ML-DSA-65 key which signed too), which
+  `AuthImpl::get_signing_key` takes (both were the public key). It is made
+  with `SignedBy::new` / `SignedBy::ed25519`.
+- `AuthImpl::create_signing_key` takes `post_quantum`, `StoredSigningKey` has
+  the field, and `AuthImpl::pin_signing_key_post_quantum` is new: an app with
+  signing keys stores the fingerprint and implements it.
+  `AuthImpl::signing_key_post_quantum_signatures` is the policy.
+- A `StoredSigningKey` no longer converts into a `BoxAuthApiKey` (`.into()`):
+  an override of `get_signing_key` which returned
+  `verify_signing_key(stored)?.into()` compared no post-quantum key. It
+  builds the key (`AuthApiKey`, or a struct of its own) once
+  `check_post_quantum_pin` took the request.
+- `AcceptedSignature` has `post_quantum` and `replay_key()`, which
+  `SeenSignatures` remembers. An app with a store of its own remembers
+  `accepted.replay_key()` where it remembered `accepted.signature`. It is
+  made by `middleware::accepted_signature`, and with `AcceptedSignature::new`
+  in an app's tests (a struct literal no longer builds one).
+- `CreateSigningKey` and `DeleteSigningKey` take the public key with or
+  without its fingerprint.
+- The client's `signed_request_headers*` return the headers as a `Vec` (six
+  by default, were an array of five), `signed_request_headers_as` signs as a
+  given `SignatureScheme` (so does `SignedPost::scheme`), and
+  `sign_request_hybrid` / `verify_request_signature` are the two ends of a
+  hybrid signature. `sign_request` is the Ed25519 signature alone, as before.
 
 Since 9.0 the first line of the signed message is `MOGH1-ED25519` (the format
 and the signature primitive; it was `mogh-signed-request-v1`): a hard switch,

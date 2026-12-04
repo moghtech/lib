@@ -1,7 +1,7 @@
 //! Refusing a signed request the second time it arrives:
 //! [SeenSignatures], the store an app's
-//! [AuthImpl::accept_signed_request] remembers signatures in, and
-//! [check_timestamp_tolerance], the bound on the tolerance it is
+//! [AuthImpl::accept_signed_request] remembers signed requests in,
+//! and [check_timestamp_tolerance], the bound on the tolerance it is
 //! meant for. The auth server doesn't call either by itself: the
 //! default hook accepts every request, an app opts in from its own.
 //!
@@ -23,12 +23,19 @@
 //! `X-API-TIMESTAMP` is further than
 //! [AuthImpl::signing_key_timestamp_tolerance_ms] from its clock.
 //! Within that window the same request could still be sent again by
-//! whoever captured it. Each signature is unique (a client signs
-//! every request, and every retry, with a new random nonce) and has
-//! one accepted form (the auth server verifies an Ed25519 signature
-//! strictly: a canonical one, in canonical base64, so nobody can turn
-//! it into another which verifies), so one seen before is a replay:
-//! 401.
+//! whoever captured it. A client signs every request, and every
+//! retry, with a new random nonce, so a key signs one request with a
+//! given timestamp and nonce: a second one is a replay, 401.
+//!
+//! What is remembered of a request is that
+//! ([AcceptedSignature::replay_key]: its public key, timestamp and
+//! nonce, each of which the signature covers), not the signature. An
+//! Ed25519 signature has one accepted form (it is verified strictly:
+//! a canonical one, in canonical base64), but a hybrid signature is
+//! two signatures over the same message, and whoever broke one of
+//! the two algorithms makes that half anew: a signature never seen
+//! before, for the same request. Which is the case the second
+//! algorithm is there for.
 //!
 //! The auth server checks the timestamp once, when the headers
 //! arrive (within the tolerance of it), and reads the body after
@@ -38,27 +45,28 @@
 //! is bounded by its own timestamp: its body is in within the
 //! tolerance plus the body timeout of it (the window, which the
 //! store reads from the app's own [AuthImpl] on every check, so the
-//! two can't drift apart), a signature checked later than that is
+//! two can't drift apart), a request checked later than that is
 //! refused all the same (401, [SIGNED_AT_ANOTHER_TIME]: the client
-//! signs anew), and a signature is remembered until past it (plus a
+//! signs anew), and a request is remembered until past it (plus a
 //! second). A replay whose headers arrive in time but whose body is
 //! held back until the original's entry would have expired is
 //! refused either way.
 //!
-//! Only signatures which verified, of signers which authenticated,
-//! reach the hook, so only those are remembered (a forged one can't
-//! fill the store or block a real one). The store holds a 32 byte
-//! digest and a deadline per signature, for the window (expired ones
-//! are pruned once more than 1024 are kept, at most once a second):
-//! its size follows the rate of signed requests the app accepts,
-//! times the window. Hence [MAX_TIMESTAMP_TOLERANCE_MS].
+//! Only requests whose signature verified, of signers which
+//! authenticated, reach the hook, so only those are remembered (a
+//! forged one can't fill the store or block a real one: nobody but
+//! the holder of the key uses up one of its nonces). The store holds
+//! a 32 byte digest and a deadline per request, for the window
+//! (expired ones are pruned once more than 1024 are kept, at most
+//! once a second): its size follows the rate of signed requests the
+//! app accepts, times the window. Hence [MAX_TIMESTAMP_TOLERANCE_MS].
 //!
 //! The store is the memory of one process. Behind a load balancer
 //! spreading requests over several instances of the app (or right
-//! after a restart) a replay can land where the signature wasn't
+//! after a restart) a replay can land where the request wasn't
 //! seen: TLS stays the primary protection. An app which runs
 //! several instances and wants every replay refused keeps the
-//! signatures in a store they share instead, as
+//! requests in a store they share instead, as
 //! [AuthImpl::accept_signed_request] describes.
 
 use std::{
@@ -78,15 +86,15 @@ use crate::{AcceptedSignature, AuthImpl};
 /// [check_timestamp_tolerance] lets an app start with: the tolerance
 /// is the replay window of a captured request where [SeenSignatures]
 /// didn't see it (another instance, a restart) as much as the clock
-/// difference it allows, and the store keeps every signature for
+/// difference it allows, and the store keeps every request for
 /// it. A minute is plenty for any clock NTP keeps.
 pub const MAX_TIMESTAMP_TOLERANCE_MS: u64 = 60_000;
 
-/// Beyond the window ([window_ms]), so a signature is forgotten
-/// only once a request carrying it can't be accepted any more.
+/// Beyond the window ([window_ms]), so a request is forgotten only
+/// once it can't be accepted any more.
 const EVICTION_SLACK_MS: i64 = 1_000;
 
-/// Past this many remembered signatures, expired ones are pruned
+/// Past this many remembered requests, expired ones are pruned
 /// (at most once every [PRUNE_EVERY_MS]).
 const PRUNE_ABOVE: usize = 1_024;
 
@@ -108,23 +116,25 @@ pub fn check_timestamp_tolerance<I: AuthImpl + ?Sized>(
   let tolerance = auth.signing_key_timestamp_tolerance_ms();
   if tolerance > MAX_TIMESTAMP_TOLERANCE_MS {
     return Err(anyhow!(
-      "The signed request timestamp tolerance is {tolerance}ms, at most {MAX_TIMESTAMP_TOLERANCE_MS}ms (a minute) are accepted: it is how long a captured signed request can be replayed where its signature wasn't seen, as much as the clock difference allowed"
+      "The signed request timestamp tolerance is {tolerance}ms, at most {MAX_TIMESTAMP_TOLERANCE_MS}ms (a minute) are accepted: it is how long a captured signed request can be replayed where it wasn't seen, as much as the clock difference allowed"
     ));
   }
   Ok(())
 }
 
-/// The signatures of the signed requests an app accepted, each
-/// until a request carrying it can't be accepted any more: see the
-/// [module docs](self). One per app, in a static, checked from its
-/// [AuthImpl::accept_signed_request] with [Self::accept_once].
+/// The signed requests an app accepted, each until it can't be
+/// accepted any more: see the [module docs](self). One per app, in
+/// a static, checked from its [AuthImpl::accept_signed_request]
+/// with [Self::accept_once].
 pub struct SeenSignatures {
   seen: Mutex<Seen>,
 }
 
 struct Seen {
-  /// sha256 of the signature → when it may be forgotten (unix ms).
-  signatures: BTreeMap<[u8; 32], i64>,
+  /// sha256 of what a request is known by
+  /// ([AcceptedSignature::replay_key]) → when it may be forgotten
+  /// (unix ms).
+  requests: BTreeMap<[u8; 32], i64>,
   last_prune: i64,
 }
 
@@ -139,49 +149,51 @@ impl SeenSignatures {
   pub const fn new() -> SeenSignatures {
     SeenSignatures {
       seen: Mutex::new(Seen {
-        signatures: BTreeMap::new(),
+        requests: BTreeMap::new(),
         last_prune: 0,
       }),
     }
   }
 
-  /// Remembers the `accepted` signature: `401 Invalid client
+  /// Remembers the `accepted` request, by its
+  /// [AcceptedSignature::replay_key]: `401 Invalid client
   /// credentials` if it was seen already, `401`
-  /// [SIGNED_AT_ANOTHER_TIME] if its request completed longer than
-  /// the window of `auth` (its
-  /// [AuthImpl::signing_key_timestamp_tolerance_ms] plus its
-  /// [AuthImpl::signed_request_body_timeout]) after its timestamp:
-  /// the auth server checked the timestamp before the body arrived,
-  /// not now. Checks and remembers in one step, so of two copies
-  /// arriving together one is refused.
+  /// [SIGNED_AT_ANOTHER_TIME] if it completed longer than the window
+  /// of `auth` (its [AuthImpl::signing_key_timestamp_tolerance_ms]
+  /// plus its [AuthImpl::signed_request_body_timeout]) after its
+  /// timestamp: the auth server checked the timestamp before the
+  /// body arrived, not now. Checks and remembers in one step, so of
+  /// two copies arriving together one is refused.
   pub fn accept_once<I: AuthImpl + ?Sized>(
     &self,
     auth: &I,
     accepted: &AcceptedSignature,
   ) -> mogh_error::Result<()> {
     self.accept_at(
-      &accepted.signature,
+      &accepted.replay_key(),
       accepted.timestamp,
       now_ms(),
       window_ms(auth),
     )
   }
 
+  /// `request`: what the request is known by
+  /// ([AcceptedSignature::replay_key]).
   fn accept_at(
     &self,
-    signature: &str,
+    request: &str,
     timestamp: i64,
     now: i64,
     window_ms: i64,
   ) -> mogh_error::Result<()> {
-    // A signature verified with this timestamp (it is signed), so a
-    // request carrying it is only ever accepted up to the window:
-    // one remembered until past it can't come back unnoticed.
+    // The request verified with this timestamp (it is signed), so
+    // it is only ever accepted up to the window: one remembered
+    // until past it can't come back unnoticed.
     let age = now.saturating_sub(timestamp);
     if age > window_ms {
       return Err(signed_too_long_ago(age));
     }
-    let digest: [u8; 32] = Sha256::digest(signature.trim()).into();
+    let digest: [u8; 32] = Sha256::digest(request).into();
     let forget_at = timestamp
       .saturating_add(window_ms)
       .saturating_add(EVICTION_SLACK_MS);
@@ -189,18 +201,18 @@ impl SeenSignatures {
       self.seen.lock().unwrap_or_else(|e| e.into_inner());
     // Measured either way, so a clock set back doesn't hold the
     // pruning off until it caught up again.
-    if seen.signatures.len() > PRUNE_ABOVE
+    if seen.requests.len() > PRUNE_ABOVE
       && now.abs_diff(seen.last_prune) >= PRUNE_EVERY_MS
     {
-      seen.signatures.retain(|_, forget_at| *forget_at > now);
+      seen.requests.retain(|_, forget_at| *forget_at > now);
       seen.last_prune = now;
     }
-    match seen.signatures.get(&digest) {
+    match seen.requests.get(&digest) {
       Some(previous) if *previous > now => {
         Err(crate::middleware::invalid_client_credentials())
       }
       _ => {
-        seen.signatures.insert(digest, forget_at);
+        seen.requests.insert(digest, forget_at);
         Ok(())
       }
     }
@@ -248,19 +260,26 @@ mod tests {
 
   use super::*;
   use crate::{
-    DynFuture, RequestAuthentication, middleware::accepted_signature,
-    provider::jwt::JwtProvider, user::BoxAuthUser,
+    DynFuture, RequestAuthentication, SignedBy,
+    middleware::accepted_signature, provider::jwt::JwtProvider,
+    user::BoxAuthUser,
   };
 
   /// The window of the default 1 s tolerance and 30 s body timeout.
   const WINDOW: i64 = 1_000 + 30_000;
 
-  fn signature() -> String {
+  /// What a request nobody made before is known by.
+  fn request() -> String {
     format!("replay-test-{}", uuid::Uuid::new_v4())
   }
 
+  /// A nonce nobody used before.
+  fn nonce() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+  }
+
   /// An app with the given tolerance and body timeout, whose hook
-  /// remembers the signatures it accepts, as the module docs show.
+  /// remembers the requests it accepts, as the module docs show.
   struct ReplayGuarded {
     tolerance_ms: u64,
     body_timeout: Duration,
@@ -311,47 +330,47 @@ mod tests {
     }
   }
 
+  /// A request of the key `key` which nobody made before.
   fn accepted(timestamp: i64) -> AcceptedSignature {
-    AcceptedSignature {
-      public_key: String::from("key"),
-      host: String::from("example.com"),
+    AcceptedSignature::new(
+      "key",
+      None,
+      "example.com",
       timestamp,
-      nonce: String::from("0123456789abcdef0123456789abcdef"),
-      signature: signature(),
-    }
+      nonce(),
+      "signature",
+    )
   }
 
-  /// A signature is accepted once, refused again while a request
-  /// carrying it could still be accepted, and forgotten after.
+  /// A request is accepted once, refused again while it could still
+  /// be accepted, and forgotten after.
   #[test]
-  fn signatures_are_accepted_once() {
+  fn requests_are_accepted_once() {
     let seen = SeenSignatures::new();
     let now = 1_758_800_000_000;
-    let signature = signature();
-    seen.accept_at(&signature, now, now, WINDOW).unwrap();
+    let request = request();
+    seen.accept_at(&request, now, now, WINDOW).unwrap();
     let err = seen
-      .accept_at(&signature, now, now + 500, WINDOW)
+      .accept_at(&request, now, now + 500, WINDOW)
       .unwrap_err();
     assert_eq!(err.status, StatusCode::UNAUTHORIZED);
     assert_eq!(err.error.to_string(), "Invalid client credentials");
     // Still remembered up to the window plus the slack.
     assert!(
-      seen
-        .accept_at(&signature, now, now + WINDOW, WINDOW)
-        .is_err()
+      seen.accept_at(&request, now, now + WINDOW, WINDOW).is_err()
     );
     // Past the window: refused for its age, whether remembered or
     // not.
     assert!(
       seen
-        .accept_at(&signature, now, now + WINDOW + 1, WINDOW)
+        .accept_at(&request, now, now + WINDOW + 1, WINDOW)
         .is_err()
     );
-    // Another signature is its own, and so is another store.
-    let other = super::tests::signature();
+    // Another request is its own, and so is another store.
+    let other = super::tests::request();
     seen.accept_at(&other, now, now, WINDOW).unwrap();
     SeenSignatures::new()
-      .accept_at(&signature, now, now, WINDOW)
+      .accept_at(&request, now, now, WINDOW)
       .unwrap();
   }
 
@@ -365,26 +384,26 @@ mod tests {
   fn replays_with_a_late_body_are_refused() {
     let seen = SeenSignatures::new();
     let timestamp = 1_758_800_000_000;
-    let signature = signature();
+    let request = request();
     seen
-      .accept_at(&signature, timestamp, timestamp + 5, WINDOW)
+      .accept_at(&request, timestamp, timestamp + 5, WINDOW)
       .unwrap();
     for late in [2_001, 3_000, 10_000, WINDOW] {
       let err = seen
-        .accept_at(&signature, timestamp, timestamp + late, WINDOW)
+        .accept_at(&request, timestamp, timestamp + late, WINDOW)
         .unwrap_err();
       assert_eq!(err.status, StatusCode::UNAUTHORIZED, "{late}");
     }
   }
 
-  /// A signature first checked later than the window after its
+  /// A request first checked later than the window after its
   /// timestamp (its body arrived that late) is refused, said as a
   /// time refused, and not remembered in place of anything.
   #[test]
-  fn signatures_older_than_the_window_are_refused() {
+  fn requests_older_than_the_window_are_refused() {
     let seen = SeenSignatures::new();
     let timestamp = 1_758_800_000_000;
-    let late = signature();
+    let late = request();
     let err = seen
       .accept_at(&late, timestamp, timestamp + WINDOW + 1, WINDOW)
       .unwrap_err();
@@ -394,9 +413,9 @@ mod tests {
       "{:#}",
       err.error
     );
-    assert!(seen.seen.lock().unwrap().signatures.is_empty());
+    assert!(seen.seen.lock().unwrap().requests.is_empty());
     // A legitimately slow body, within the window: accepted once.
-    let slow = signature();
+    let slow = request();
     seen
       .accept_at(&slow, timestamp, timestamp + WINDOW, WINDOW)
       .unwrap();
@@ -413,26 +432,24 @@ mod tests {
   fn future_timestamps_are_remembered_long_enough() {
     let seen = SeenSignatures::new();
     let now = 1_758_800_000_000;
-    let signature = signature();
-    seen.accept_at(&signature, now + 900, now, WINDOW).unwrap();
+    let request = request();
+    seen.accept_at(&request, now + 900, now, WINDOW).unwrap();
     assert!(
       seen
-        .accept_at(&signature, now + 900, now + 900 + WINDOW, WINDOW)
+        .accept_at(&request, now + 900, now + 900 + WINDOW, WINDOW)
         .is_err()
     );
   }
 
-  /// Signatures are kept to their deadline: past [PRUNE_ABOVE] of
+  /// Requests are kept to their deadline: past [PRUNE_ABOVE] of
   /// them the expired ones are dropped, at most once a second, the
   /// live ones stay (and are still refused).
   #[test]
-  fn expired_signatures_are_pruned() {
+  fn expired_requests_are_pruned() {
     let seen = SeenSignatures::new();
-    let len = || seen.seen.lock().unwrap().signatures.len();
+    let len = || seen.seen.lock().unwrap().requests.len();
     let accept = |timestamp, now| {
-      seen
-        .accept_at(&signature(), timestamp, now, WINDOW)
-        .unwrap()
+      seen.accept_at(&request(), timestamp, now, WINDOW).unwrap()
     };
     let t0 = 1_758_800_000_000;
     // Signed a window ago: forgotten at t0 + 1 s.
@@ -448,7 +465,7 @@ mod tests {
     assert_eq!(len(), 2 * (PRUNE_ABOVE + 1));
     // A second later the first batch has expired: the next check
     // drops it, and keeps the rest.
-    let live = signature();
+    let live = request();
     seen
       .accept_at(&live, t0 + 1_000, t0 + 1_000, WINDOW)
       .unwrap();
@@ -509,11 +526,12 @@ mod tests {
   /// A verified request always carries its signature: the auth
   /// server refuses (401) one whose signature headers can't be read
   /// back, rather than hand the hook nothing to check. The hook of
-  /// an app using the store refuses a signature it has seen.
+  /// an app using the store refuses a request it has seen.
   #[tokio::test]
   async fn missing_signatures_fail_closed() {
-    let signed =
-      RequestAuthentication::PublicKey(String::from("key"));
+    let signed = RequestAuthentication::PublicKey(SignedBy::ed25519(
+      String::from("key"),
+    ));
     let err =
       accepted_signature(&signed, &axum::http::HeaderMap::new())
         .err()

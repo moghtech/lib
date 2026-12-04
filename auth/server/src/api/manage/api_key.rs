@@ -1,8 +1,11 @@
 use anyhow::{Context as _, anyhow};
-use mogh_auth_client::api::manage::{
-  CreateApiKey, CreateApiKeyResponse, CreateSigningKey,
-  CreateSigningKeyResponse, DeleteApiKey, DeleteApiKeyResponse,
-  DeleteSigningKey, DeleteSigningKeyResponse,
+use mogh_auth_client::{
+  api::manage::{
+    CreateApiKey, CreateApiKeyResponse, CreateSigningKey,
+    CreateSigningKeyResponse, DeleteApiKey, DeleteApiKeyResponse,
+    DeleteSigningKey, DeleteSigningKeyResponse,
+  },
+  config::PostQuantumSignatures,
 };
 use mogh_error::{AddStatusCode as _, AddStatusCodeError as _};
 use mogh_resolver::Resolve;
@@ -132,17 +135,27 @@ impl Resolve<ManageArgs> for DeleteApiKey {
 
 /// The public key as signed requests are matched with (base64 spki
 /// der), so a key given in another encoding (pem) is stored in the
-/// form the middleware returns. BAD_REQUEST if it isn't an Ed25519
-/// public key: signatures only verify with one. An X25519 key (as
-/// signing keys were before 7.0) is told so.
+/// form the middleware returns, and the fingerprint of its
+/// ML-DSA-65 key when it is given with it
+/// (`<public key>.<fingerprint>`, [mogh_pki::pq::HybridPublicKey]).
+/// BAD_REQUEST if it isn't an Ed25519 public key: signatures only
+/// verify with one. An X25519 key (as signing keys were before 7.0)
+/// is told so.
 fn normalize_public_key(
   public_key: &str,
-) -> mogh_error::Result<String> {
-  mogh_pki::SpkiPublicKey::from_maybe_pem(
+) -> mogh_error::Result<(String, Option<String>)> {
+  mogh_pki::pq::HybridPublicKey::parse(
     mogh_pki::PkiKind::Signature,
-    public_key.trim(),
+    public_key,
   )
-  .map(mogh_pki::SpkiPublicKey::into_inner)
+  .map(|key| {
+    (
+      key.public_key.into_inner(),
+      key
+        .post_quantum
+        .map(mogh_pki::pq::PqFingerprint::into_inner),
+    )
+  })
   .map_err(|e| {
     if e.is::<mogh_pki::WrongKeyAlgorithm>() {
       e.context("Invalid public key: signing keys are Ed25519 keys")
@@ -186,6 +199,22 @@ async fn check_public_key_unused<I: AuthImpl + ?Sized>(
 /// Deleting one ([delete_signing_key]) works either way, so keys
 /// stored while they were enabled can be removed.
 ///
+/// A public key given with the fingerprint of its ML-DSA-65 key
+/// (`<public key>.<fingerprint>`) is enrolled from the start. One
+/// given without, and one generated here, is enrolled by the first
+/// request it signs with both keys which the server accepts, so the
+/// private key the response carries also works in a client which
+/// can't make the post-quantum signature. Where only enrolled keys
+/// are taken ([PostQuantumSignatures::Required]) a generated key is
+/// stored with its fingerprint, and a public key without one is
+/// refused (BAD_REQUEST).
+///
+/// A generated key's private key (the Ed25519 seed its ML-DSA-65 key
+/// is derived from) travels in the response, so it is as secret as
+/// the connection which delivered it: a key which should hold against
+/// a quantum computer is made on the client and registered as
+/// `<public key>.<fingerprint>`.
+///
 /// It doesn't check [AuthImpl::check_username_locked], as
 /// [create_api_key]: the management api's `CreateSigningKey` does.
 pub async fn create_signing_key<I: AuthImpl + ?Sized>(
@@ -205,19 +234,43 @@ pub async fn create_signing_key<I: AuthImpl + ?Sized>(
     normalize_cidr_whitelist(auth, body.cidr_whitelist)?;
 
   let public_key = body.public_key.trim();
+  // Only enrolled keys authenticate: one stored without its
+  // fingerprint could never be used.
+  let enrolled_only = auth.signing_key_post_quantum_signatures()
+    == PostQuantumSignatures::Required;
 
-  let (private_key, public_key) = if public_key.is_empty() {
+  let (private_key, public_key, post_quantum) = if public_key
+    .is_empty()
+  {
     let key_pair = mogh_pki::EncodedKeyPair::generate(
       mogh_pki::PkiKind::Signature,
     )?;
+    let post_quantum = if enrolled_only {
+      key_pair
+        .hybrid_public_key(mogh_pki::PkiKind::Signature)?
+        .post_quantum
+        .map(mogh_pki::pq::PqFingerprint::into_inner)
+    } else {
+      None
+    };
     (
       Some(key_pair.private.into_inner()),
       key_pair.public.into_inner(),
+      post_quantum,
     )
   } else {
-    let public_key = normalize_public_key(public_key)?;
+    let (public_key, post_quantum) =
+      normalize_public_key(public_key)?;
+    if enrolled_only && post_quantum.is_none() {
+      return Err(
+        anyhow!(
+          "This server only takes signing keys registered with their post-quantum key: give the public key with its fingerprint (<public key>.<fingerprint>), as the client holding the private key prints it"
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
     check_public_key_unused(auth, &public_key).await?;
-    (None, public_key)
+    (None, public_key, post_quantum)
   };
 
   auth
@@ -229,6 +282,7 @@ pub async fn create_signing_key<I: AuthImpl + ?Sized>(
         cidr_whitelist,
       },
       public_key,
+      post_quantum,
     )
     .await?;
 
@@ -273,9 +327,12 @@ pub async fn delete_signing_key<I: AuthImpl + ?Sized>(
   // Keys stored before public keys were normalized may be in
   // another encoding, and keys stored before 7.0 are X25519 keys
   // (which no request can be signed with anymore): fall back to the
-  // key as given, so they can still be deleted.
-  let public_key =
-    normalize_public_key(&public_key).unwrap_or(public_key);
+  // key as given, so they can still be deleted. A key is found by
+  // its Ed25519 public key, whether or not the fingerprint is given
+  // with it.
+  let public_key = normalize_public_key(&public_key)
+    .map(|(public_key, _)| public_key)
+    .unwrap_or(public_key);
 
   let expected_user_id =
     auth.get_signing_key_owner_id(public_key.clone()).await?;
@@ -320,16 +377,67 @@ mod tests {
     .unwrap();
     // The form the middleware returns for a signed request.
     let canonical = keys.public().to_string();
-    assert_eq!(normalize_public_key(&canonical).unwrap(), canonical);
+    let classical = (canonical.clone(), None);
+    assert_eq!(normalize_public_key(&canonical).unwrap(), classical);
     assert_eq!(
       normalize_public_key(&format!("  {canonical}\n")).unwrap(),
-      canonical
+      classical
     );
     // Pem (eg. the public key file) matches the same key.
     assert_eq!(
       normalize_public_key(&keys.public.as_pem()).unwrap(),
-      canonical
+      classical
     );
+    // With the fingerprint of its ML-DSA-65 key, as the holder of
+    // the private key prints it.
+    let hybrid = keys
+      .hybrid_public_key(mogh_pki::PkiKind::Signature)
+      .unwrap();
+    let fingerprint = hybrid.post_quantum.clone().unwrap();
+    assert_eq!(
+      hybrid.to_string(),
+      format!("{canonical}.{fingerprint}")
+    );
+    assert_eq!(
+      normalize_public_key(&format!(" {hybrid}\n")).unwrap(),
+      (canonical.clone(), Some(fingerprint.into_inner()))
+    );
+  }
+
+  /// What comes after the public key is the fingerprint of a
+  /// post-quantum key, or the key is refused: nothing is stored as a
+  /// fingerprint which no key has.
+  #[test]
+  fn test_normalize_public_key_rejects_invalid_fingerprints() {
+    let keys = mogh_pki::EncodedKeyPair::generate(
+      mogh_pki::PkiKind::Signature,
+    )
+    .unwrap();
+    let hybrid = keys
+      .hybrid_public_key(mogh_pki::PkiKind::Signature)
+      .unwrap()
+      .to_string();
+    let public_key = keys.public().to_string();
+    for invalid in [
+      format!("{public_key}."),
+      format!("{public_key}.AAAA"),
+      format!("{public_key}.not a fingerprint"),
+      // A fingerprint is 32 bytes.
+      format!("{public_key}.{public_key}"),
+      format!("{hybrid}A"),
+      format!("{hybrid}.{}", hybrid.rsplit_once('.').unwrap().1),
+      // The fingerprint alone.
+      hybrid.rsplit_once('.').unwrap().1.to_string(),
+      format!(".{}", hybrid.rsplit_once('.').unwrap().1),
+    ] {
+      let err = normalize_public_key(&invalid).unwrap_err();
+      assert_eq!(err.status, StatusCode::BAD_REQUEST, "{invalid:?}");
+      assert_eq!(
+        err.error.to_string(),
+        "Invalid public key",
+        "{invalid:?}"
+      );
+    }
   }
 
   #[test]
@@ -381,7 +489,14 @@ mod tests {
     signing_keys: bool,
     /// The owner lookup fails (the storage is down).
     lookup_fails: bool,
+    post_quantum_signatures: PostQuantumSignatures,
+    /// The signing keys which were stored.
+    created: std::sync::Arc<std::sync::Mutex<Vec<CreatedKey>>>,
   }
+
+  /// A signing key as it was stored: the public key, and the
+  /// fingerprint it was stored with.
+  type CreatedKey = (String, Option<String>);
 
   impl KnownKeyAuth {
     fn knowing(known: String) -> KnownKeyAuth {
@@ -389,7 +504,12 @@ mod tests {
         known,
         signing_keys: true,
         lookup_fails: false,
+        post_quantum_signatures: PostQuantumSignatures::default(),
+        created: Default::default(),
       }
+    }
+    fn created(&self) -> Vec<CreatedKey> {
+      self.created.lock().unwrap().clone()
     }
   }
 
@@ -432,12 +552,23 @@ mod tests {
     ) -> crate::DynFuture<mogh_error::Result<()>> {
       Box::pin(async { Ok(()) })
     }
+    fn signing_key_post_quantum_signatures(
+      &self,
+    ) -> PostQuantumSignatures {
+      self.post_quantum_signatures
+    }
     fn create_signing_key(
       &self,
       _: String,
       _: CreateApiKey,
-      _: String,
+      public_key: String,
+      post_quantum: Option<String>,
     ) -> crate::DynFuture<mogh_error::Result<()>> {
+      self
+        .created
+        .lock()
+        .unwrap()
+        .push((public_key, post_quantum));
       Box::pin(async { Ok(()) })
     }
     fn get_signing_key_owner_id(
@@ -617,13 +748,191 @@ mod tests {
       );
     }
     let auth = KnownKeyAuth {
-      known: public_key.clone(),
       signing_keys: false,
-      lookup_fails: false,
+      ..KnownKeyAuth::knowing(public_key.clone())
     };
     delete_signing_key(&auth, "owner", public_key)
       .await
       .unwrap();
+  }
+
+  /// A public key given with the fingerprint of its ML-DSA-65 key is
+  /// stored with it (enrolled from the start), in the form requests
+  /// are matched with. One given without, and one the server
+  /// generates, is stored without: its first request signed with
+  /// both keys enrolls it. The key is one key either way: found by
+  /// its Ed25519 public key, to refuse a second one and to delete
+  /// it.
+  #[tokio::test]
+  async fn test_create_signing_key_with_a_post_quantum_key() {
+    let create = |public_key: String| CreateSigningKey {
+      name: "key".into(),
+      expires: 0,
+      cidr_whitelist: Vec::new(),
+      public_key,
+    };
+    let hybrid = |keys: &mogh_pki::EncodedKeyPair| {
+      keys
+        .hybrid_public_key(mogh_pki::PkiKind::Signature)
+        .unwrap()
+    };
+    let fingerprint = |keys: &mogh_pki::EncodedKeyPair| {
+      hybrid(keys).post_quantum.unwrap().into_inner()
+    };
+    let generate = || {
+      mogh_pki::EncodedKeyPair::generate(mogh_pki::PkiKind::Signature)
+        .unwrap()
+    };
+    let known = generate();
+    for policy in [
+      PostQuantumSignatures::Optional,
+      PostQuantumSignatures::Enrolled,
+    ] {
+      let auth = KnownKeyAuth {
+        post_quantum_signatures: policy,
+        ..KnownKeyAuth::knowing(known.public().to_string())
+      };
+      let keys = generate();
+      // With the fingerprint, also around a pem.
+      for public_key in [
+        hybrid(&keys).to_string(),
+        format!("{}.{}", keys.public.as_pem(), fingerprint(&keys)),
+      ] {
+        create_signing_key(&auth, "user".into(), create(public_key))
+          .await
+          .unwrap();
+      }
+      // Without.
+      create_signing_key(
+        &auth,
+        "user".into(),
+        create(keys.public().to_string()),
+      )
+      .await
+      .unwrap();
+      // Generated: the private key works in a client which signs
+      // with the Ed25519 key alone.
+      let res = create_signing_key(
+        &auth,
+        "user".into(),
+        create(String::new()),
+      )
+      .await
+      .unwrap();
+      let generated = mogh_pki::EncodedKeyPair::from_private_key(
+        mogh_pki::PkiKind::Signature,
+        &res.private_key.unwrap(),
+      )
+      .unwrap();
+      let public_key = keys.public().to_string();
+      assert_eq!(
+        auth.created(),
+        [
+          (public_key.clone(), Some(fingerprint(&keys))),
+          (public_key.clone(), Some(fingerprint(&keys))),
+          (public_key, None),
+          (generated.public().to_string(), None),
+        ]
+      );
+      // A key which is stored is not stored again with a
+      // fingerprint: it is found by the Ed25519 key.
+      let err = create_signing_key(
+        &auth,
+        "someone-else".into(),
+        create(hybrid(&known).to_string()),
+      )
+      .await
+      .err()
+      .unwrap();
+      assert_eq!(err.status, StatusCode::CONFLICT);
+      // A fingerprint which is none.
+      let err = create_signing_key(
+        &auth,
+        "user".into(),
+        create(format!("{}.AAAA", keys.public())),
+      )
+      .await
+      .err()
+      .unwrap();
+      assert_eq!(err.status, StatusCode::BAD_REQUEST);
+      assert_eq!(auth.created().len(), 4);
+      // Deleted by the public key as its holder prints it.
+      delete_signing_key(&auth, "owner", hybrid(&known).to_string())
+        .await
+        .unwrap();
+    }
+  }
+
+  /// Where only enrolled keys are taken
+  /// ([PostQuantumSignatures::Required]), none is stored without its
+  /// fingerprint, as it could never be used: a generated key is
+  /// stored with the one of its own ML-DSA-65 key, a public key
+  /// without one is refused.
+  #[tokio::test]
+  async fn test_create_signing_key_where_only_enrolled_keys_are_taken()
+   {
+    let create = |public_key: String| CreateSigningKey {
+      name: "key".into(),
+      expires: 0,
+      cidr_whitelist: Vec::new(),
+      public_key,
+    };
+    let auth = KnownKeyAuth {
+      post_quantum_signatures: PostQuantumSignatures::Required,
+      ..KnownKeyAuth::knowing(String::new())
+    };
+    let keys = mogh_pki::EncodedKeyPair::generate(
+      mogh_pki::PkiKind::Signature,
+    )
+    .unwrap();
+    for public_key in
+      [keys.public().to_string(), keys.public.as_pem()]
+    {
+      let err =
+        create_signing_key(&auth, "user".into(), create(public_key))
+          .await
+          .err()
+          .unwrap();
+      assert_eq!(err.status, StatusCode::BAD_REQUEST);
+      let text = format!("{:#}", err.error);
+      assert!(text.contains("<public key>.<fingerprint>"), "{text}");
+    }
+    assert!(auth.created().is_empty());
+    let hybrid = keys
+      .hybrid_public_key(mogh_pki::PkiKind::Signature)
+      .unwrap();
+    create_signing_key(
+      &auth,
+      "user".into(),
+      create(hybrid.to_string()),
+    )
+    .await
+    .unwrap();
+    let res =
+      create_signing_key(&auth, "user".into(), create(String::new()))
+        .await
+        .unwrap();
+    let generated = mogh_pki::EncodedKeyPair::from_private_key(
+      mogh_pki::PkiKind::Signature,
+      &res.private_key.unwrap(),
+    )
+    .unwrap();
+    let generated = generated
+      .hybrid_public_key(mogh_pki::PkiKind::Signature)
+      .unwrap();
+    assert_eq!(
+      auth.created(),
+      [
+        (
+          hybrid.public_key.to_string(),
+          hybrid.post_quantum.map(|f| f.into_inner())
+        ),
+        (
+          generated.public_key.to_string(),
+          generated.post_quantum.map(|f| f.into_inner())
+        ),
+      ]
+    );
   }
 
   /// Only a public key which isn't found (404) is unused: a lookup
@@ -787,6 +1096,7 @@ mod tests {
       user_id: String,
       _: CreateApiKey,
       _: String,
+      _: Option<String>,
     ) -> crate::DynFuture<mogh_error::Result<()>> {
       self.stored.lock().unwrap().push(user_id);
       Box::pin(async { Ok(()) })
