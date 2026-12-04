@@ -1,8 +1,18 @@
 import { type CborMap, decodeCbor } from "./cbor.ts";
 import { hex } from "./encoding.ts";
 
-/** The format version this package reads: the `v` of a payload. */
+/**
+ * The format version (the `v` of a payload) of a key signed with
+ * Ed25519 alone: the root signature is over `P || I2`.
+ */
 export const FORMAT_VERSION = 1;
+
+/**
+ * The format version (the `v` of a payload) of a key with a
+ * post-quantum signature: the root's Ed25519 and ML-DSA-65 signatures
+ * are over `P || I2 || F`. The fields of the payload are the same.
+ */
+export const HYBRID_FORMAT_VERSION = 2;
 
 /** The most bytes a payload may have. */
 export const MAX_PAYLOAD_BYTES = 4096;
@@ -17,7 +27,11 @@ const TIERS: readonly SupporterTier[] = ["individual", "organization", "sponsor"
  * the root signature over the payload bytes verifies.
  */
 export interface SupporterPayload {
-  /** `v`. Only `FORMAT_VERSION` is valid. */
+  /**
+   * `v`: `FORMAT_VERSION` for a key signed with Ed25519 alone,
+   * `HYBRID_FORMAT_VERSION` for a key with a post-quantum signature.
+   * Nothing else is valid.
+   */
   version: number;
   /** `k`: the id of the root key which signed the key, lowercase hex. */
   rootKeyId: string;

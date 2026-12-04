@@ -1,7 +1,14 @@
-import { chooseWebCrypto, supporterCrypto } from "./crypto.ts";
+import {
+  ML_DSA_65_PUBLIC_KEY_BYTES,
+  ML_DSA_65_SIGNATURE_BYTES,
+  chooseWebCrypto,
+  supporterCrypto,
+  verifyMlDsa65,
+} from "./crypto.ts";
 import { base64urlDecode, base64urlEncode, concatBytes, utf8 } from "./encoding.ts";
 import {
   FORMAT_VERSION,
+  HYBRID_FORMAT_VERSION,
   MAX_PAYLOAD_BYTES,
   decodePayloadMap,
   isDate,
@@ -9,7 +16,12 @@ import {
   readPayload,
   type SupporterPayload,
 } from "./payload.ts";
-import { REVOKED, type RootKeys, findRootKey } from "./roots.ts";
+import {
+  ML_DSA_65_SPKI_PREFIX,
+  REVOKED,
+  type RootKeys,
+  lookUpRoot,
+} from "./roots.ts";
 import type { SignedSupporterKey } from "./types.ts";
 
 /** Where "Become a supporter" leads. */
@@ -57,20 +69,24 @@ export interface VerifySupporterKeyOptions {
   /**
    * The root public keys this app trusts, hardcoded in the app: each
    * app has its own. The root of a key is found among them by the id
-   * derived from each. Without one nothing verifies.
+   * derived from each. Without one nothing verifies. A root key given
+   * with its ML-DSA-65 key (`<Ed25519 key>.<ML-DSA-65 key>`) takes
+   * only a key which carries both signatures of the root.
    */
   rootKeys: RootKeys;
   /** The revoked key ids. Default: `REVOKED`. */
   revoked?: readonly string[];
   /**
-   * The WebCrypto to verify with, used as given. By default the page's
-   * `crypto.subtle` where it does Ed25519, else the JavaScript
-   * implementation this package ships (`@noble/ed25519` and
-   * `@noble/hashes`), with the same verdicts: a page which is not a
-   * secure context (plain http from another host than localhost) has
-   * no WebCrypto, and browsers before Chrome 137, Safari 17 and
-   * Firefox 130 have it without Ed25519. `null` takes the JavaScript
-   * implementation whatever the page has.
+   * The WebCrypto to verify the Ed25519 signatures and hashes with,
+   * used as given. By default the page's `crypto.subtle` where it does
+   * Ed25519, else the JavaScript implementation this package ships
+   * (`@noble/ed25519` and `@noble/hashes`), with the same verdicts: a
+   * page which is not a secure context (plain http from another host
+   * than localhost) has no WebCrypto, and browsers before Chrome 137,
+   * Safari 17 and Firefox 130 have it without Ed25519. `null` takes
+   * the JavaScript implementation whatever the page has. The ML-DSA-65
+   * signatures are verified in JavaScript either way
+   * (`@noble/post-quantum`).
    */
   subtle?: SubtleCrypto | null;
 }
@@ -110,27 +126,98 @@ function decodeField(
   return bytes;
 }
 
+/** What the answer for a key with a post-quantum signature has more. */
+interface PostQuantum {
+  /** `SPq`. */
+  payloadSig: Uint8Array<ArrayBuffer>;
+  /** `I2q`, the raw key. */
+  instancePublicKey: Uint8Array<ArrayBuffer>;
+  /** `SNq`. */
+  nonceSig: Uint8Array<ArrayBuffer>;
+}
+
+const POST_QUANTUM_FIELDS = [
+  "payload_sig_post_quantum",
+  "instance_public_key_post_quantum",
+  "nonce_sig_post_quantum",
+] as const;
+
+/**
+ * The three `post_quantum` fields of a response: all of them, for a
+ * key with a post-quantum signature, or none (`undefined`). A field
+ * which is `null` counts as left out.
+ */
+function decodePostQuantum(
+  response: SignedSupporterKey,
+): PostQuantum | undefined {
+  const given = POST_QUANTUM_FIELDS.filter(
+    (name) => response[name] !== undefined && response[name] !== null,
+  );
+  if (given.length === 0) return undefined;
+  if (given.length !== POST_QUANTUM_FIELDS.length) {
+    throw new SupporterKeyError(
+      `The response has ${given.length} of the 3 post-quantum fields: a key has all of them, or none`,
+    );
+  }
+  return {
+    payloadSig: decodeField(
+      response,
+      "payload_sig_post_quantum",
+      ML_DSA_65_SIGNATURE_BYTES,
+    ),
+    instancePublicKey: decodeField(
+      response,
+      "instance_public_key_post_quantum",
+      ML_DSA_65_PUBLIC_KEY_BYTES,
+    ),
+    nonceSig: decodeField(
+      response,
+      "nonce_sig_post_quantum",
+      ML_DSA_65_SIGNATURE_BYTES,
+    ),
+  };
+}
+
 /**
  * Verifies a `GetSupporterKey` response offline, and throws with the
  * reason when it shows no badge (a `SupporterKeyError`, or whatever
  * decoding or a WebCrypto given threw). `verifySupporterKey` is this
  * with the reason logged instead.
  *
- * The signatures and hashes are checked with the page's WebCrypto
- * where it does Ed25519, else in JavaScript (see `subtle`): a page
- * which is not a secure context, eg. `http://192.168.1.10:9120`,
- * verifies all the same. In order:
+ * The Ed25519 signatures and hashes are checked with the page's
+ * WebCrypto where it does Ed25519, else in JavaScript (see `subtle`):
+ * a page which is not a secure context, eg.
+ * `http://192.168.1.10:9120`, verifies all the same. The ML-DSA-65
+ * signatures are checked in JavaScript on every page. In order:
  *
  * 1. The response is decoded: `payload_sig` 64 bytes,
  *    `instance_public_key` 32, `nonce_sig` 64, `payload` at most 4 KiB.
+ *    A key with a post-quantum signature answers with three fields
+ *    more, all of them or none: `payload_sig_post_quantum` 3309 bytes,
+ *    `instance_public_key_post_quantum` 1952,
+ *    `nonce_sig_post_quantum` 3309.
  * 2. The payload's `k` picks the root key in `rootKeys`, nothing else
- *    of it is trusted yet.
- * 3. The root verifies `payload_sig` over `payload || instance_public_key`.
- * 4. Now trusted, the payload has `v` 1 and `a` this app.
+ *    of it is trusted yet. `rootKeys` is read as a whole: while an
+ *    entry is no root key, the key is refused here, with the position
+ *    of the entry and the reason.
+ * 3. The root verifies `payload_sig` over the root message:
+ *    `payload || instance_public_key`, and for a key with a
+ *    post-quantum signature `payload || instance_public_key || F`,
+ *    where `F` is the SHA-256 of the SPKI DER of
+ *    `instance_public_key_post_quantum`. A root key given with its
+ *    ML-DSA-65 key takes only a key with a post-quantum signature, and
+ *    verifies `payload_sig_post_quantum` over the same bytes too. A
+ *    root key given as its Ed25519 key alone verifies the Ed25519
+ *    signature of either kind of key, and nothing more: this build
+ *    does not know the root's ML-DSA-65 key.
+ * 4. Now trusted, the payload has `v` 1, or 2 for a key with a
+ *    post-quantum signature, and `a` this app.
  * 5. The instance key verifies `nonce_sig` over
  *    `UTF-8("{app}-supporter-v1") || nonce || SHA-256(payload)` for the
  *    nonce this page drew: a captured response, or a proxy without the
- *    instance private key, verifies for no other nonce.
+ *    instance private key, verifies for no other nonce. Under a root
+ *    key given with its ML-DSA-65 key, the ML-DSA-65 instance key
+ *    verifies `nonce_sig_post_quantum` over the same bytes too.
  * 6. `releaseDate` is at most `c`.
  * 7. `i` is not in `revoked`.
  */
@@ -174,6 +261,7 @@ export async function checkSupporterKey(
   const payloadSig = decodeField(response, "payload_sig", 64);
   const instancePublicKey = decodeField(response, "instance_public_key", 32);
   const nonceSig = decodeField(response, "nonce_sig", 64);
+  const postQuantum = decodePostQuantum(response);
 
   // 2
   if (!Array.isArray(rootKeys)) {
@@ -184,23 +272,57 @@ export async function checkSupporterKey(
   const map = decodePayloadMap(payload);
   // The root whose id, derived from its key, the payload names.
   const kid = payloadRootKeyId(map);
-  const rootDer = await findRootKey(rootKeys, kid, subtle);
-  if (rootDer === undefined) {
+  const { root, unreadable } = await lookUpRoot(rootKeys, kid, subtle);
+  // An entry of the app is no root key: no key verifies.
+  if (unreadable !== undefined) throw new SupporterKeyError(unreadable);
+  if (root === undefined) {
     throw new SupporterKeyError(`No root key with the id ${kid} is trusted`);
   }
 
   // 3: the root key's raw 32 bytes end its SPKI DER.
-  const root = rootDer.slice(rootDer.length - 32);
-  const signed = concatBytes(payload, instancePublicKey);
-  if (!(await verifyEd25519(root, payloadSig, signed))) {
+  const rootKey = root.der.slice(root.der.length - 32);
+  const signed =
+    postQuantum === undefined
+      ? concatBytes(payload, instancePublicKey)
+      : concatBytes(
+          payload,
+          instancePublicKey,
+          // `F`, the fingerprint of the ML-DSA-65 instance key.
+          await sha256(
+            concatBytes(
+              new Uint8Array(ML_DSA_65_SPKI_PREFIX),
+              postQuantum.instancePublicKey,
+            ),
+          ),
+        );
+  if (!(await verifyEd25519(rootKey, payloadSig, signed))) {
     throw new SupporterKeyError("The root signature does not verify");
+  }
+  // Which signatures the root has to have made is decided by how the
+  // app gives the root key, never by the response.
+  const bothSignatures = root.postQuantum !== undefined;
+  if (root.postQuantum !== undefined) {
+    if (postQuantum === undefined) {
+      throw new SupporterKeyError(
+        `The key has no post-quantum signature, which the root key ${kid} requires here`,
+      );
+    }
+    if (!verifyMlDsa65(root.postQuantum, postQuantum.payloadSig, signed)) {
+      throw new SupporterKeyError(
+        "The post-quantum root signature does not verify",
+      );
+    }
   }
 
   // 4
   const supporter = readPayload(map);
-  if (supporter.version !== FORMAT_VERSION) {
+  const version =
+    postQuantum === undefined ? FORMAT_VERSION : HYBRID_FORMAT_VERSION;
+  if (supporter.version !== version) {
     throw new SupporterKeyError(
-      `The key has the format version ${supporter.version}, this package reads ${FORMAT_VERSION}`,
+      `The key has the format version ${supporter.version}, a key ${
+        postQuantum === undefined ? "without" : "with"
+      } a post-quantum signature has ${version}`,
     );
   }
   if (supporter.app !== app) {
@@ -217,6 +339,15 @@ export async function checkSupporterKey(
   );
   if (!(await verifyEd25519(instancePublicKey, nonceSig, message))) {
     throw new SupporterKeyError("The nonce signature does not verify");
+  }
+  if (
+    bothSignatures &&
+    (postQuantum === undefined ||
+      !verifyMlDsa65(postQuantum.instancePublicKey, postQuantum.nonceSig, message))
+  ) {
+    throw new SupporterKeyError(
+      "The post-quantum nonce signature does not verify",
+    );
   }
 
   // 6

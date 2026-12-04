@@ -230,6 +230,9 @@ export interface SetSupporterKey {
  * verify the key offline, and nothing secret. All fields are
  * base64url without padding.
  * 
+ * A key with a post-quantum signature answers with the three
+ * `post_quantum` fields too, a key without one with none of them.
+ * 
  * The typescript package has it as `SignedSupporterKey` too.
  */
 export interface SignedSupporterKey {
@@ -238,7 +241,10 @@ export interface SignedSupporterKey {
 	 * key.
 	 */
 	payload: string;
-	/** `SP`, the root key's signature over `P || I2`. */
+	/**
+	 * `SP`, the root key's Ed25519 signature over the root message
+	 * ([root_message]).
+	 */
 	payload_sig: string;
 	/** `I2`, the instance public key, 32 bytes. */
 	instance_public_key: string;
@@ -247,6 +253,18 @@ export interface SignedSupporterKey {
 	 * ([nonce_message]).
 	 */
 	nonce_sig: string;
+	/**
+	 * `SPq`, the root key's ML-DSA-65 signature over the root
+	 * message, 3309 bytes.
+	 */
+	payload_sig_post_quantum?: string;
+	/** `I2q`, the ML-DSA-65 instance public key, 1952 bytes. */
+	instance_public_key_post_quantum?: string;
+	/**
+	 * `SNq`, the ML-DSA-65 instance key's signature over the nonce
+	 * message, 3309 bytes.
+	 */
+	nonce_sig_post_quantum?: string;
 }
 
 /** The requests of `/supporter/read`. */

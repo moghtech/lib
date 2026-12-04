@@ -123,13 +123,29 @@ for (const [implementation, subtle] of [
       // Another key (the example key of RFC 8410) does not stand in.
       const other = "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=";
       assert.match(await refused({ rootKeys: [other] }), /No root key with the id fe812c12f3ab4ce6/);
-      // Among several, and entries which are no key: passed over.
-      const several = [other, "not a key", 5 as never, fixture.ROOT_SPKI];
-      assert.ok(await verify({ rootKeys: several }));
-      assert.match(await refused({ rootKeys: ["not a key", 5 as never] }), /No root key/);
+      // Among several.
+      assert.ok(await verify({ rootKeys: [other, fixture.ROOT_SPKI] }));
+      assert.ok(await verify({ rootKeys: [fixture.ROOT_SPKI, other] }));
+      // The list is read as a whole: an entry which is no key fails
+      // every key, wherever it stands, and is named by its position.
+      assert.match(
+        await refused({ rootKeys: [other, "not a key", fixture.ROOT_SPKI] }),
+        /The root key at position 2 of this build is not valid \| The root key is not base64/,
+      );
+      assert.match(
+        await refused({ rootKeys: [fixture.ROOT_SPKI, other, 5 as never] }),
+        /The root key at position 3 of this build is not valid \| The root key is not a string/,
+      );
+      assert.match(
+        await refused({ rootKeys: ["", fixture.ROOT_SPKI] }),
+        /The root key at position 1 of this build is not valid \| The root key is not the SPKI DER of an Ed25519 key/,
+      );
       // An X25519 key is no root key.
       const x25519 = ["MCowBQYDK2VuAyEA6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw="];
-      assert.match(await refused({ rootKeys: x25519 }), /No root key/);
+      assert.match(
+        await refused({ rootKeys: x25519 }),
+        /The root key at position 1 of this build is not valid \| The root key is not the SPKI DER of an Ed25519 key/,
+      );
       // The old form, ids to keys, is refused whole.
       assert.match(
         await refused({ rootKeys: { [fixture.ROOT_KID]: fixture.ROOT_SPKI } as never }),
@@ -365,8 +381,11 @@ describe("WebCrypto or JavaScript", () => {
     } as unknown as SubtleCrypto;
     assert.equal(await reason({ subtle: failing }), "Error: digest failed");
     await assert.rejects(findRootKey(fixture.ROOT_KEYS, fixture.ROOT_KID, failing), /digest failed/);
-    // An entry which is no key is passed over before WebCrypto.
-    assert.equal(await findRootKey(["not a key", 5 as never], fixture.ROOT_KID, failing), undefined);
+    // An entry which is no key is refused before WebCrypto is asked.
+    await assert.rejects(
+      findRootKey(["not a key", 5 as never], fixture.ROOT_KID, failing),
+      /The root key at position 1 of this build is not valid \| The root key is not base64/,
+    );
     assert.deepEqual(await findRootKey(fixture.ROOT_KEYS, fixture.ROOT_KID), new Uint8Array(Buffer.from(fixture.ROOT_SPKI, "base64")));
     // One without Ed25519 too: no badge, rather than another one.
     const old = countingWebCrypto(false);

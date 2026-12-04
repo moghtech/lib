@@ -1,5 +1,6 @@
 import * as ed from "@noble/ed25519";
 import { sha256, sha512 } from "@noble/hashes/sha2.js";
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 
 /**
  * The cryptography a supporter key is verified with: SHA-256 and
@@ -7,7 +8,9 @@ import { sha256, sha512 } from "@noble/hashes/sha2.js";
  * implementation of `@noble/ed25519` and `@noble/hashes` this package
  * ships for a page which has none, with the same verdicts:
  * `chooseWebCrypto` makes the choice, `supporterCrypto` gives the one
- * chosen.
+ * chosen. The ML-DSA-65 signatures of a key with a post-quantum
+ * signature are verified in JavaScript whatever the choice
+ * (`verifyMlDsa65`).
  */
 export interface SupporterCrypto {
   /** `WebCrypto` or `JavaScript`. */
@@ -60,6 +63,45 @@ const JAVASCRIPT: SupporterCrypto = {
     return ed.verify(signature, message, publicKey, { zip215: false });
   },
 };
+
+/** The length of an ML-DSA-65 public key, in bytes. */
+export const ML_DSA_65_PUBLIC_KEY_BYTES = 1952;
+
+/** The length of an ML-DSA-65 signature, in bytes. */
+export const ML_DSA_65_SIGNATURE_BYTES = 3309;
+
+/**
+ * Whether `signature` (3309 bytes) is the ML-DSA-65 signature (FIPS
+ * 204, with an empty context) of `publicKey` (its 1952 raw bytes) over
+ * `message`: the second signature of a root key given with its
+ * post-quantum key, and of the instance key of a supporter key signed
+ * by one.
+ *
+ * Always the JavaScript implementation of `@noble/post-quantum`, on
+ * every page, never WebCrypto: few browsers' WebCrypto has ML-DSA
+ * yet, a page which is not a secure context has no WebCrypto at all,
+ * and one implementation gives one verdict everywhere. Verifying
+ * handles nothing secret, so nothing here needs to be constant time.
+ * Anything but a signature which verifies is `false`, also input of
+ * another length.
+ */
+export function verifyMlDsa65(
+  publicKey: Uint8Array,
+  signature: Uint8Array,
+  message: Uint8Array,
+): boolean {
+  if (
+    publicKey.length !== ML_DSA_65_PUBLIC_KEY_BYTES ||
+    signature.length !== ML_DSA_65_SIGNATURE_BYTES
+  ) {
+    return false;
+  }
+  try {
+    return ml_dsa65.verify(signature, message, publicKey) === true;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * RFC 8032 §7.1 TEST 1: a public key, and its signature of the empty

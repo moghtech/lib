@@ -75,21 +75,56 @@ failure:
 
 1. The response decodes: all four fields base64url without padding,
    `payload_sig` 64 bytes, `instance_public_key` 32, `nonce_sig` 64,
-   `payload` at most 4 KiB.
+   `payload` at most 4 KiB. A key with a post-quantum signature
+   answers with three fields more, all of them or none:
+   `payload_sig_post_quantum` 3309 bytes,
+   `instance_public_key_post_quantum` 1952, `nonce_sig_post_quantum`
+   3309.
 2. The payload's `k` names a root key in `rootKeys`. Nothing else of
-   the payload is trusted yet.
+   the payload is trusted yet. `rootKeys` is read as a whole: while
+   an entry is no root key, no key verifies ("The root key at
+   position 2 of this build is not valid").
 3. The root key verifies `payload_sig` over
-   `payload || instance_public_key`.
-4. The payload, now trusted, has `v` 1 and `a` this app.
+   `payload || instance_public_key`, and for a key with a post-quantum
+   signature over `payload || instance_public_key || F`, where `F` is
+   the SHA-256 of the SPKI DER of `instance_public_key_post_quantum`.
+   A root key given with its ML-DSA-65 key takes only a key with a
+   post-quantum signature, and verifies `payload_sig_post_quantum`
+   over the same bytes too.
+4. The payload, now trusted, has `v` 1, or 2 for a key with a
+   post-quantum signature, and `a` this app.
 5. The instance key verifies `nonce_sig` over
    `UTF-8("{app}-supporter-v1") || nonce || SHA-256(payload)` for the
    nonce this page drew. A captured response, or a proxy without the
-   instance private key, verifies for no other nonce.
+   instance private key, verifies for no other nonce. Under a root key
+   given with its ML-DSA-65 key, `instance_public_key_post_quantum`
+   verifies `nonce_sig_post_quantum` over the same bytes too.
 6. `releaseDate` is at most `c`, the last release date the key covers.
 7. `i`, the key's id, is not in `revoked`.
 
 `checkSupporterKey` is the same with the reason thrown instead of
 logged, for tests.
+
+## Post-quantum signatures
+
+A quantum computer finds the private key of an Ed25519 public key,
+and the root public keys are in the source of each app: whoever has
+one signs a supporter key for any name, on every release which trusts
+the root. So a root key can sign with an ML-DSA-65 key (FIPS 204) too,
+and how the app gives the root key decides what a key needs, never
+the response:
+
+| The root key is given | A key without a post-quantum signature | A key with one |
+| --- | --- | --- |
+| as its Ed25519 key alone | verifies by the Ed25519 signatures | verifies by the Ed25519 signatures: this build does not know the root's ML-DSA-65 key |
+| with its ML-DSA-65 key | no badge: "The key has no post-quantum signature, which the root key ... requires here" | verifies by the Ed25519 and the ML-DSA-65 signatures, of the root and of the nonce |
+
+The [Rust crate](../rs) has the format, and the same table for the
+server. Both signatures of each pair have to verify, so the Ed25519
+ones keep what they give today whatever becomes of ML-DSA-65. The
+payload's `k` picks the root, so the table holds root by root: a
+release takes nothing a quantum computer could sign once every root
+key it lists is given with its ML-DSA-65 key.
 
 ## Branding
 
@@ -141,18 +176,35 @@ Rust crate's, which checks again.
 
 - `rootKeys` (`RootKeys`): the root public keys which sign this
   app's supporter keys, each the Ed25519 public key as base64 SPKI
-  DER. The id of a key is derived from it (`rootKeyId`), never
-  declared. They are app-specific and this package ships none: the
-  app hardcodes its own, eg. as a frozen `SUPPORTER_ROOT_KEYS`. The
-  keys are given by Mogh. Rotation adds an entry and removes the
-  old one a few releases later; several may be trusted at once. The
-  app's server hardcodes the same keys (the Rust crate's
-  `supporter_root_keys`) and serves a key only when it verifies under
-  them: keep the two in step.
+  DER (60 characters), or, for a root which signs with ML-DSA-65 too,
+  that key, a `.`, and the ML-DSA-65 public key as base64 SPKI DER
+  (2693 characters in all, one string): given this way, the root
+  takes only keys with a post-quantum signature.
+  `rootKeyIsPostQuantum` says which an entry is. The id of a key is
+  derived from its Ed25519 key (`rootKeyId`), never declared, and is
+  the same either way. They are app-specific and this package ships
+  none: the app hardcodes its own, eg. as a frozen
+  `SUPPORTER_ROOT_KEYS`. The keys are given by Mogh. Rotation adds an
+  entry and removes the old one a few releases later; several may be
+  trusted at once. The app's server hardcodes the same keys (the Rust
+  crate's `supporter_root_keys`) and serves a key only when it
+  verifies under them: keep the two in step.
+  The list is read as a whole: while an entry is no root key (a key
+  copied short, a space before the `.`, a placeholder), no supporter
+  key verifies, with the position of the entry and the reason. Passed
+  over, such an entry would leave what the others say, which may be
+  less than the app meant: next to an entry of the same root given as
+  its Ed25519 key alone, keys signed with Ed25519 alone would verify.
+  An ML-DSA-65 key under which anyone signs is no root key either
+  (`isWeakPostQuantumKey`: under a zeroed placeholder, a signature
+  made of public values alone verifies for every message), as a
+  point of small order is none for Ed25519.
   `checkRootKeys` checks a list in a test of the app: every entry is
   a key (a canonical point of the curve, not of small order, as the
-  Rust crate's `check_root_keys` checks), listed once, and none is
-  the fixture's test root. It resolves to their ids.
+  Rust crate's `check_root_keys` checks, alone or with an ML-DSA-65
+  key), listed once, one way or the other, and none is the fixture's
+  test root or has its ML-DSA-65 key, which are public. It resolves
+  to their ids.
 - `REVOKED`, the default `revoked`: key ids as lowercase hyphenated
   UUIDs.
 - `releaseDate`: the `YYYY-MM-DD` the release was published. Never
@@ -227,6 +279,13 @@ the work to JavaScript. The `subtle` option of `checkSupporterKey` /
 for the JavaScript implementation. The tests run every verdict
 through both, and crafted signatures too.
 
+The ML-DSA-65 signatures are verified in JavaScript in every browser,
+with [`@noble/post-quantum`](https://github.com/paulmillr/noble-post-quantum):
+WebCrypto has ML-DSA only in the newest browsers, and one
+implementation everywhere gives one verdict everywhere. A
+verification takes about a millisecond, and a page verifies two, once
+per load. Only public data is handled: the browser holds no key.
+
 The JavaScript verification follows RFC 8032's rules rather than
 noble's default ZIP-215 ones (`zip215: false`): it refuses non
 canonical encodings, small order public keys and an `S` of the group
@@ -248,6 +307,16 @@ checks both implementations, WebCrypto as Node has it).
   badge shows: an update is a change of this package, made on purpose
   (read the release, bump the pin, run the tests), never one a fresh
   install picks up on its own.
+- `@noble/post-quantum`: the JavaScript ML-DSA-65 verification
+  above, by the author of the other two, on `@noble/hashes` (SHA-3)
+  and `@noble/curves`. Only `ml_dsa65.verify` is used: about 9 KB
+  gzipped (23 KB minified) more in an app's bundle. Pinned to an exact
+  version like the other two. It has no independent audit of its own
+  that this package relies on: it is checked here against signatures
+  made by aws-lc (the Rust crate), Go and WebCrypto
+  (`../test_vectors.json`, `tests/post_quantum.test.ts`), and a key is
+  never taken on the ML-DSA-65 signature alone, the Ed25519 one has to
+  verify too.
 - `mogh_auth_client`: `fetchJson` sends the client's requests, so a
   failed one rejects with its `RequestError`, as auth and app
   requests do.
@@ -300,4 +369,8 @@ test root key (`tests/fixture.ts`, the same as
 `mogh_supporter::fixture` in Rust). Never embed that root in a
 release: `checkRootKeys` refuses it. `tests/vectors.test.ts` runs the
 vectors of `../test_vectors.json`, which the Rust crate's tests run
-too: add a case there, not to one side.
+too: add a case there, not to one side. `tests/post_quantum.test.ts`
+uses the key with a post-quantum signature of the same fixture
+(`hybrid_fixture` in the vectors), and issues keys of its own under
+the test root, which is how the `issued_keys` vector the Rust crate
+verifies was made.
