@@ -17,8 +17,13 @@ import {
   AuthProfileSections,
   HoldOpen,
   Page,
+  PostQuantumStatus,
+  PUBLIC_KEY_FINGERPRINT_DESCRIPTION,
   RevealOnce,
   Section,
+  publicKeyError,
+  publicKeyHints,
+  publicKeyValue,
   useHoldOpen,
   useManageAuth,
 } from "mogh_ui";
@@ -63,6 +68,9 @@ export default function Profile() {
     </Page>
   );
 }
+
+/** What to do about a pasted public key which can't be used. */
+const KEY_HINTS = publicKeyHints("example.key");
 
 const KEY_KIND_LABEL: Record<Types.ApiKeyKind, string> = {
   [Types.ApiKeyKind.ApiKey]: "Api Key",
@@ -111,6 +119,13 @@ function ApiKeys() {
               </Table.Td>
               <Table.Td>
                 <Code>{key.key.slice(0, 16)}...</Code>
+              </Table.Td>
+              <Table.Td>
+                {/* Whether the server keeps the fingerprint of the
+                    key's post-quantum key, mogh_ui's badge. */}
+                {key.kind === Types.ApiKeyKind.SigningKey && (
+                  <PostQuantumStatus fingerprint={key.post_quantum} />
+                )}
               </Table.Td>
               <Table.Td>
                 <Text size="sm" c="dimmed">
@@ -165,20 +180,35 @@ function NewApiKeyModal({
       ]);
     },
   });
+  // A public key of the user's own pair: optional, empty has the
+  // server generate the pair. With the fingerprint of its
+  // post-quantum key the key is registered enrolled.
+  const [publicKey, setPublicKey] = useState("");
+  const keyError = publicKeyError(publicKey, KEY_HINTS);
   const { mutate: createSigningKey } = useManageAuth("CreateSigningKey", {
     onSuccess: ({ private_key }) => {
       onSuccess();
-      setCreated([{ label: "Private Key", value: private_key ?? "" }]);
+      if (private_key) {
+        setCreated([{ label: "Private Key", value: private_key }]);
+      } else {
+        // The user's own pair: nothing to show.
+        notifications.show({
+          message: "Signing key created.",
+          color: "green",
+        });
+        close();
+      }
     },
   });
   // While the new secret shows: a stray click or Escape doesn't
   // lose it, Done asks whether it was saved first.
   const { held, setHeld } = useHoldOpen();
-  const close = () => {
+  function close() {
     setCreated(undefined);
     setName("");
+    setPublicKey("");
     onClose();
-  };
+  }
   return (
     <Modal
       opened={opened}
@@ -217,9 +247,24 @@ function NewApiKeyModal({
               },
             ]}
           />
+          {kind === Types.ApiKeyKind.SigningKey && (
+            <Textarea
+              label="Public key"
+              description={`Optional: the Ed25519 public key of your own pair, whose private key then never leaves your machine. Empty: the server generates the pair. ${PUBLIC_KEY_FINGERPRINT_DESCRIPTION}`}
+              placeholder="MCowBQYDK2VwAyEA…"
+              value={publicKey}
+              onChange={(e) => setPublicKey(e.target.value)}
+              error={keyError}
+              autosize
+              minRows={2}
+              styles={{ input: { fontFamily: "monospace" } }}
+            />
+          )}
           <Group justify="end">
             <Button
-              disabled={!name}
+              disabled={
+                !name || (kind === Types.ApiKeyKind.SigningKey && !!keyError)
+              }
               onClick={() =>
                 kind === Types.ApiKeyKind.ApiKey
                   ? create({ name, expires: 0, cidr_whitelist: [] })
@@ -227,7 +272,7 @@ function NewApiKeyModal({
                       name,
                       expires: 0,
                       cidr_whitelist: [],
-                      public_key: "",
+                      public_key: publicKeyValue(publicKey),
                     })
               }
             >

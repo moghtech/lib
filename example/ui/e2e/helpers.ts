@@ -45,10 +45,20 @@ export async function expectLoggedInAs(page: Page, username: string) {
  * tests add). So the switch is first brought to the middle of the
  * viewport, at once: the page scrolls smoothly by default, and the
  * click would not wait for that.
+ *
+ * Under load a forced click can still be lost (it goes to the point
+ * the switch had, and the page can move between the scroll and the
+ * click): setChecked then fails with "Clicking the checkbox did not
+ * change its state". The switch holds form state only (it changes
+ * nothing on the server until a save), and setChecked does nothing
+ * once the state is right, so the scroll and the click are tried
+ * again until the state holds.
  */
 export async function setSwitch(toggle: Locator, checked: boolean) {
-  await toMiddle(toggle);
-  await toggle.setChecked(checked, { force: true });
+  await expect(async () => {
+    await toMiddle(toggle);
+    await toggle.setChecked(checked, { force: true, timeout: 2_000 });
+  }).toPass({ timeout: 15_000 });
 }
 
 /**

@@ -1,3 +1,4 @@
+import { readFileSync } from "fs";
 import path from "path";
 import { defineConfig } from "@playwright/test";
 
@@ -17,12 +18,29 @@ export const APP_URL = `http://localhost:${APP_PORT}`;
 export const IDP_URL = `http://127.0.0.1:${IDP_PORT}`;
 
 /**
- * The supporter key of mogh_supporter's fixture (for `komodo`, which
- * the example plays), wrapped like a pasted key would be. An admin
- * sets it in the settings in e2e/supporter.spec.ts, with the branding
- * of the organization, and the badge shows "Acme Corp" for it.
+ * The supporter key of mogh_supporter's fixture which has a
+ * post-quantum signature (for `komodo`, which the example plays),
+ * wrapped like a pasted key would be: about 4.7 KB of text, read from
+ * the vectors the Rust crate and the typescript package share. An
+ * admin sets it in the settings in e2e/supporter.spec.ts, with the
+ * branding of the organization, and the badge shows "Acme Corp" for
+ * it.
  */
-export const SUPPORTER_KEY = [
+export const SUPPORTER_KEY: string = (
+  JSON.parse(
+    readFileSync(path.join(REPO, "supporter/test_vectors.json"), "utf8"),
+  ).hybrid_fixture[0].key as string
+)
+  .match(/.{1,68}/g)!
+  .join("\n");
+
+/**
+ * The fixture's key for the same supporter without a post-quantum
+ * signature: signed by the test root with Ed25519 alone. The example
+ * gives its root key with the ML-DSA-65 key, so this one is refused,
+ * by the server and by the browser.
+ */
+export const CLASSICAL_SUPPORTER_KEY = [
   "qGF2AWFrSP6BLBLzq0zmYWlQAZCjwntqfMKx8EpdnjyPIWFhZmtvbW9kb2FuaUFjbWUg",
   "Q29ycGF0bG9yZ2FuaXphdGlvbmFzajIwMjUtMDEtMTVhY2oyMDI3LTA5LTMw.B569urTv",
   "MsFeTldR8Cmt9cnCY7SB81t_cG4-53VueFqF51BOmrAmoYk1o0toBHlUe0Z0WBpN2sGD",

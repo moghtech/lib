@@ -1,6 +1,8 @@
+import { createHash, createPrivateKey, createPublicKey, sign } from "crypto";
 import { readFileSync } from "fs";
 import path from "path";
 import { expect, test, type Page } from "@playwright/test";
+import { checkSupporterKey } from "mogh_supporter";
 import {
   expectLoggedInAs,
   logIn,
@@ -10,11 +12,16 @@ import {
   uniqueName,
 } from "./helpers";
 import { ADMIN, ADMIN_PASSWORD } from "./global-setup";
-import { SUPPORTER_KEY } from "../playwright.config";
+import { CLASSICAL_SUPPORTER_KEY, SUPPORTER_KEY } from "../playwright.config";
 
 // The first test sets the key in the settings, the next ones rely on
 // it (and on the branding set along the way), and the last removes
 // it: in this order, one after the other.
+//
+// The example gives its root key with the ML-DSA-65 key
+// (src/lib/supporter.ts, and the server the same): the key of these
+// tests is the fixture's with a post-quantum signature, and what is
+// signed with Ed25519 alone is refused, by the server and by the page.
 test.describe.configure({ mode: "serial" });
 
 /**
@@ -31,6 +38,14 @@ const covered = RELEASE_DATE <= COVERS;
 
 /** The instance private key: the only secret in the key. */
 const SECRET = SUPPORTER_KEY.replace(/\s/g, "").split(".")[2];
+
+/**
+ * The test root as an app gives a root key which signs with Ed25519
+ * alone: what the fixture's key without a post-quantum signature
+ * verifies under.
+ */
+const CLASSICAL_ROOT =
+  "MCowBQYDK2VwAyEA6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw=";
 
 /** A 1x1 png, to upload as the icon. */
 const PNG = Buffer.from(
@@ -80,6 +95,95 @@ async function tamperWithTheKey(page: Page) {
   });
 }
 
+/** The answer of the server to `GetSupporterKey`, changed on the way. */
+async function changeTheAnswer(
+  page: Page,
+  change: (body: Record<string, string | undefined>) => void,
+) {
+  await page.route("**/supporter/read/GetSupporterKey", async (route) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    // The key with a post-quantum signature answers with these three.
+    for (const field of [
+      "payload_sig_post_quantum",
+      "instance_public_key_post_quantum",
+      "nonce_sig_post_quantum",
+    ]) {
+      expect(body?.[field], field).toBeTruthy();
+    }
+    change(body);
+    await route.fulfill({ response, json: body });
+  });
+}
+
+/** base64url text with its first character changed: other bytes. */
+const changed = (text: string | undefined) =>
+  (text?.startsWith("A") ? "B" : "A") + text?.slice(1);
+
+/**
+ * Answers `GetSupporterKey` as a server which has the fixture's key
+ * without a post-quantum signature would: its payload, the Ed25519
+ * signature of the test root, the instance public key, and the
+ * instance key's Ed25519 signature for the nonce of the request. Every
+ * signature in it is valid, and none is post-quantum: what whoever
+ * finds the Ed25519 private key of a root from its public key, with a
+ * quantum computer, can answer for any name.
+ *
+ * Resolves to how many answers were given, each of which verified
+ * under the test root given without its ML-DSA-65 key.
+ */
+async function answerWithTheClassicalKey(page: Page) {
+  const [payload, payloadSig, seed] = CLASSICAL_SUPPORTER_KEY.replace(
+    /\s/g,
+    "",
+  ).split(".");
+  // The PKCS#8 DER of an Ed25519 private key is this, then its seed.
+  const instanceKey = createPrivateKey({
+    key: Buffer.concat([
+      Buffer.from("302e020100300506032b657004220420", "hex"),
+      Buffer.from(seed, "base64url"),
+    ]),
+    format: "der",
+    type: "pkcs8",
+  });
+  // The SPKI DER of the public key is 12 bytes, then the key.
+  const instancePublicKey = createPublicKey(instanceKey)
+    .export({ format: "der", type: "spki" })
+    .subarray(12)
+    .toString("base64url");
+  const answers = { count: 0 };
+  await page.route("**/supporter/read/GetSupporterKey", async (route) => {
+    const { nonce } = JSON.parse(route.request().postData() ?? "{}");
+    expect(nonce).toHaveLength(43);
+    const message = Buffer.concat([
+      Buffer.from("komodo-supporter-v1"),
+      Buffer.from(nonce, "base64url"),
+      createHash("sha256").update(Buffer.from(payload, "base64url")).digest(),
+    ]);
+    const response = {
+      payload,
+      payload_sig: payloadSig,
+      instance_public_key: instancePublicKey,
+      nonce_sig: sign(null, message, instanceKey).toString("base64url"),
+    };
+    if (covered) {
+      // The answer is a good one where the root signs with Ed25519
+      // alone: only how this app gives its root key refuses it.
+      const supporter = await checkSupporterKey({
+        app: "komodo",
+        releaseDate: RELEASE_DATE,
+        nonce: new Uint8Array(Buffer.from(nonce, "base64url")),
+        response,
+        rootKeys: [CLASSICAL_ROOT],
+      });
+      expect(supporter.name).toBe("Acme Corp");
+    }
+    answers.count += 1;
+    await route.fulfill({ json: response });
+  });
+  return answers;
+}
+
 test("an admin sets the key in the settings, the badge appears", async ({
   page,
 }) => {
@@ -114,18 +218,34 @@ test("an admin sets the key in the settings, the badge appears", async ({
 
   // So is a key which parses but does not verify: here, the key with
   // another instance key than the root signed. Nothing is saved.
-  const [payload, signature] = SUPPORTER_KEY.replace(/\s/g, "").split(".");
+  const [payload, signature, , postQuantumSignature] = SUPPORTER_KEY.replace(
+    /\s/g,
+    "",
+  ).split(".");
   await input.fill(
-    `${payload}.${signature}.BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc`,
+    `${payload}.${signature}.BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc.${postQuantumSignature}`,
   );
   await save.click();
   await expect(
-    notification(page, /root signature does not verify/),
+    notification(page, /The root signature does not verify/),
   ).toBeVisible();
   await expect(status).toContainText("No supporter key");
   await expect(page.getByTestId("become-supporter")).toBeVisible();
 
-  // The key as pasted, wrapped.
+  // And the key the test root signed with Ed25519 alone: this app
+  // gives its root key with the ML-DSA-65 key, so takes only a key
+  // with both signatures.
+  await input.fill(CLASSICAL_SUPPORTER_KEY);
+  await save.click();
+  await expect(
+    notification(page, /The key has no post-quantum signature/),
+  ).toBeVisible();
+  await expect(status).toContainText("No supporter key");
+  await expect(page.getByTestId("become-supporter")).toBeVisible();
+
+  // The key as pasted, wrapped: about 4.7 KB with its post-quantum
+  // signature.
+  expect(SUPPORTER_KEY.split(".")).toHaveLength(4);
   await input.fill(SUPPORTER_KEY);
   await save.click();
   await expect(notification(page, "Supporter key saved.")).toBeVisible();
@@ -476,6 +596,97 @@ test("an answer changed on the way shows no badge", async ({ page }) => {
   await signUp(page, uniqueName("tampered"));
   await expect(page.getByTestId("become-supporter")).toBeVisible();
   await expect(page.getByTestId("supporter-badge")).toHaveCount(0);
+});
+
+test("an answer signed with Ed25519 alone shows no badge", async ({ page }) => {
+  // Every signature of the answer is valid, and the root signed the
+  // key: with Ed25519, the one a quantum computer forges.
+  const answers = await answerWithTheClassicalKey(page);
+  const section = await openSettings(page);
+  // The server still says what it has: the key with both signatures.
+  await expect(section.getByTestId("supporter-key-status")).toContainText(
+    "Acme Corp",
+  );
+  await expect(page.getByTestId("become-supporter")).toBeVisible();
+  await expect(page.getByTestId("supporter-badge")).toHaveCount(0);
+  await expect(page.getByTestId("home-button")).toHaveText("Mogh Example");
+  // The admin reads why next to the server's verdict.
+  await expect(
+    section.getByTestId("supporter-key-browser-problem"),
+  ).toContainText(
+    "The key has no post-quantum signature, which the root key fe812c12f3ab4ce6 requires here",
+  );
+  // It was that answer which the page refused.
+  expect(answers.count).toBeGreaterThan(0);
+});
+
+test("an answer needs all of its post-quantum signatures", async ({
+  page,
+  browser,
+}) => {
+  // The answer as the server gave it, for comparison: the badge.
+  await signUp(page, uniqueName("postquantum"));
+  if (covered) {
+    await expect(page.getByTestId("supporter-badge")).toBeVisible();
+  }
+
+  for (const [change, problem] of [
+    // The three fields dropped: the Ed25519 signatures of this key are
+    // over other bytes than those of a key without the fields.
+    [
+      (body) => {
+        delete body.payload_sig_post_quantum;
+        delete body.instance_public_key_post_quantum;
+        delete body.nonce_sig_post_quantum;
+      },
+      "The root signature does not verify",
+    ],
+    // One of them dropped.
+    [
+      (body) => {
+        delete body.nonce_sig_post_quantum;
+      },
+      "The response has 2 of the 3 post-quantum fields",
+    ],
+    // The root's ML-DSA-65 signature is not the root's.
+    [
+      (body) => {
+        body.payload_sig_post_quantum = changed(body.payload_sig_post_quantum);
+      },
+      "The post-quantum root signature does not verify",
+    ],
+    // The ML-DSA-65 instance key is not the one the root signed for.
+    [
+      (body) => {
+        body.instance_public_key_post_quantum = changed(
+          body.instance_public_key_post_quantum,
+        );
+      },
+      "The root signature does not verify",
+    ],
+    // The ML-DSA-65 signature of the nonce is not the instance key's:
+    // every other signature of the answer verifies.
+    [
+      (body) => {
+        body.nonce_sig_post_quantum = changed(body.nonce_sig_post_quantum);
+      },
+      "The post-quantum nonce signature does not verify",
+    ],
+  ] as [(body: Record<string, string | undefined>) => void, string][]) {
+    const context = await browser.newContext();
+    const other = await context.newPage();
+    await changeTheAnswer(other, change);
+    const section = await openSettings(other);
+    await expect(section.getByTestId("supporter-key-status")).toContainText(
+      "Acme Corp",
+    );
+    await expect(other.getByTestId("become-supporter"), problem).toBeVisible();
+    await expect(other.getByTestId("supporter-badge")).toHaveCount(0);
+    await expect(
+      section.getByTestId("supporter-key-browser-problem"),
+    ).toContainText(problem);
+    await context.close();
+  }
 });
 
 test("the server's answer for another nonce shows no badge", async ({ page }) => {
