@@ -1,7 +1,7 @@
 [package]
 name = "mogh_auth_client"
 description = "Client library for Mogh Auth Server embedded API."
-version = "11.1.1"
+version = "12.0.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -11,8 +11,9 @@ repository.workspace = true
 # for a `reqwest::blocking::Client`.
 blocking = ["reqwest/blocking"]
 # Signing requests with the private key of a signing key, see
-# `signature`.
-pki = ["dep:mogh_pki", "dep:rand"]
+# `signature`: an Ed25519 and an ML-DSA-65 signature (the `hybrid`
+# feature of mogh_pki, which brings aws-lc-rs).
+pki = ["dep:mogh_pki", "mogh_pki/hybrid", "dep:rand"]
 utoipa = ["dep:utoipa", "mogh_error/utoipa"]
 
 [dependencies]
@@ -39,3 +40,5 @@ strum.workspace = true
 [dev-dependencies]
 # The tests of the async request functions.
 tokio.workspace = true
+# Taking a signature apart in the tests.
+data-encoding.workspace = true

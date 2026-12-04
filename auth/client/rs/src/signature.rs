@@ -3,18 +3,33 @@
 //! Ed25519 key), and the server recognizes it by the public key stored
 //! with the signing key (`CreateSigningKey`).
 //!
-//! A signed request carries five headers (`signed_request_headers`):
+//! A signed request carries six headers (`signed_request_headers`):
 //! - [API_PUBLIC_KEY_HEADER]: the public key of the signing key.
+//! - [API_PQ_PUBLIC_KEY_HEADER]: the ML-DSA-65 public key which goes
+//!   with it.
 //! - [API_HOST_HEADER]: the host of the server the request is signed
 //!   for.
 //! - [API_TIMESTAMP_HEADER]: the time the signature was made at.
 //! - [API_NONCE_HEADER]: a random value, new for every request.
 //! - [API_SIGNATURE_HEADER]: the signature over
-//!   [SignedRequest::message].
+//!   [SignedRequest::hybrid_message].
+//!
+//! The signature is two ([SignatureScheme::Hybrid]): an Ed25519
+//! signature, and one by the ML-DSA-65 key derived from the same
+//! private key (`mogh_pki::pq`), which a quantum computer finding
+//! the Ed25519 private key from its public key can't make. The
+//! server keeps the fingerprint of the ML-DSA-65 key with the signing
+//! key (from `CreateSigningKey`, or from the first request signed
+//! with it), and from then on takes no request of that key signed
+//! with the Ed25519 key alone. A request signed that way
+//! ([SignatureScheme::Ed25519]) carries five headers, without
+//! [API_PQ_PUBLIC_KEY_HEADER], and its signature is over
+//! [SignedRequest::message]: what a server before 12 takes, and a
+//! client whose runtime has no ML-DSA sends.
 //!
 //! The signature covers the host of the server, the request method,
 //! path and query, timestamp, nonce and body. It is verified with the
-//! public key alone: the server holds nothing which could sign for a
+//! public keys alone: the server holds nothing which could sign for a
 //! client. Within the timestamp tolerance of the server (1 second by
 //! default) the headers only authenticate this exact request again,
 //! never one with another method, path, query or body, and never at
@@ -77,12 +92,59 @@ pub const API_PUBLIC_KEY_HEADER: &str = "x-api-public-key";
 /// (whoever passes a request on to another server sets that too).
 pub const API_HOST_HEADER: &str = "x-api-host";
 pub const API_NONCE_HEADER: &str = "x-api-nonce";
+/// The ML-DSA-65 public key of a request with a hybrid signature
+/// ([SignatureScheme::Hybrid]): base64 spki der, 2632 characters. The
+/// server compares its fingerprint with the one it keeps for the
+/// signing key. A request without it is signed with the Ed25519 key
+/// alone.
+pub const API_PQ_PUBLIC_KEY_HEADER: &str = "x-api-pq-public-key";
 
 /// The first line of every [SignedRequest::message]: the format
 /// (`MOGH1`) and the signature primitive. A signature made with the same key for
 /// anything else never verifies as a request, and a later format or
 /// another primitive gets another first line.
 pub const SIGNED_REQUEST_VERSION: &str = "MOGH1-ED25519";
+
+/// The first line of every [SignedRequest::hybrid_message]: the
+/// format (`MOGH2`) and the two signature primitives.
+pub const HYBRID_SIGNED_REQUEST_VERSION: &str =
+  "MOGH2-ED25519-MLDSA65";
+
+/// How the error starts (`401`) which a server answers a request
+/// with that is signed with the Ed25519 key alone, where it only
+/// takes one with the post-quantum signature too: the key signed
+/// with it before (or was registered with its fingerprint), or the
+/// server takes nothing else. The key itself is fine: the client has
+/// to sign with [SignatureScheme::Hybrid] (a version which does, a
+/// runtime with ML-DSA).
+pub const POST_QUANTUM_SIGNATURE_REQUIRED: &str =
+  "A post-quantum signature is required";
+
+/// How a request is signed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SignatureScheme {
+  /// An Ed25519 and an ML-DSA-65 signature
+  /// ([HYBRID_SIGNED_REQUEST_VERSION], six headers), by the two keys
+  /// of the private key. The default.
+  #[default]
+  Hybrid,
+  /// The Ed25519 signature alone ([SIGNED_REQUEST_VERSION], five
+  /// headers): for a server before 12, which takes no other. A
+  /// server refuses it for a key which signed with
+  /// [SignatureScheme::Hybrid] before
+  /// ([POST_QUANTUM_SIGNATURE_REQUIRED]).
+  Ed25519,
+}
+
+impl SignatureScheme {
+  /// The first line of the message a request is signed over.
+  pub fn version(&self) -> &'static str {
+    match self {
+      SignatureScheme::Hybrid => HYBRID_SIGNED_REQUEST_VERSION,
+      SignatureScheme::Ed25519 => SIGNED_REQUEST_VERSION,
+    }
+  }
+}
 
 /// How the error starts (`401`) which a server answers a request
 /// with that is signed for a host ([API_HOST_HEADER]) it is not
@@ -167,7 +229,50 @@ pub struct SignedRequest<'a> {
 }
 
 impl SignedRequest<'_> {
-  /// The message which is signed: one line each, joined by `\n`
+  /// The message a hybrid signature is over
+  /// ([SignatureScheme::Hybrid]): one line each, joined by `\n`
+  /// without a trailing one. Both signatures are over these bytes,
+  /// the ML-DSA-65 one with an empty context.
+  ///
+  /// ```text
+  /// MOGH2-ED25519-MLDSA65
+  /// {public_key}
+  /// {post_quantum_fingerprint}
+  /// {host}
+  /// {method}
+  /// {path_and_query}
+  /// {timestamp}
+  /// {nonce}
+  /// {sha256(body) hex}
+  /// ```
+  ///
+  /// - `public_key`: the Ed25519 public key ([API_PUBLIC_KEY_HEADER]:
+  ///   base64 spki der).
+  /// - `post_quantum_fingerprint`: the fingerprint of the ML-DSA-65
+  ///   public key ([API_PQ_PUBLIC_KEY_HEADER]): the base64 SHA-256
+  ///   of its spki der.
+  ///
+  /// The keys are signed with the request, so neither signature is
+  /// one of a request with another key beside it, and the Ed25519
+  /// half is no signature of [Self::message].
+  pub fn hybrid_message(
+    &self,
+    public_key: &str,
+    post_quantum_fingerprint: &str,
+  ) -> String {
+    format!(
+      "{HYBRID_SIGNED_REQUEST_VERSION}\n{public_key}\n{post_quantum_fingerprint}\n{}\n{}\n{}\n{}\n{}\n{}",
+      self.host,
+      self.method,
+      self.path_and_query,
+      self.timestamp,
+      self.nonce,
+      body_sha256(self.body),
+    )
+  }
+
+  /// The message the Ed25519 signature alone is over
+  /// ([SignatureScheme::Ed25519]): one line each, joined by `\n`
   /// without a trailing one.
   ///
   /// ```text
@@ -337,10 +442,13 @@ pub fn random_nonce() -> anyhow::Result<String> {
   Ok(nonce)
 }
 
-/// The signature of `request`: 64 bytes, base64. It is sent in
+/// The Ed25519 signature of `request` alone
+/// ([SignatureScheme::Ed25519]): 64 bytes, base64. It is sent in
 /// [API_SIGNATURE_HEADER], next to the public key of `private_key`
 /// ([API_PUBLIC_KEY_HEADER]) and the host, timestamp and nonce of
-/// the request. [signed_request_headers] makes all five.
+/// the request. [signed_request_headers_as] makes all five.
+/// [sign_request_hybrid] is the signature requests are sent with by
+/// default.
 ///
 /// - `private_key`: the private key of the signing key, an Ed25519
 ///   key (pkcs8 base64 or pem).
@@ -359,6 +467,146 @@ pub fn sign_request(
     request.message().as_bytes(),
   )
   .context("Failed to sign the request")
+}
+
+/// The hybrid signature of a request ([sign_request_hybrid]), with
+/// the public key the server verifies its ML-DSA-65 half with.
+#[cfg(feature = "pki")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HybridRequestSignature {
+  /// [API_PUBLIC_KEY_HEADER]: the Ed25519 public key of the private
+  /// key, as it is signed.
+  pub public_key: String,
+  /// [API_PQ_PUBLIC_KEY_HEADER]: the ML-DSA-65 public key of the
+  /// private key (base64 spki der).
+  pub post_quantum_public_key: String,
+  /// [API_SIGNATURE_HEADER]: the Ed25519 signature followed by the
+  /// ML-DSA-65 signature, 3373 bytes, base64 (4500 characters).
+  pub signature: String,
+}
+
+/// The hybrid signature of `request` ([SignatureScheme::Hybrid]): an
+/// Ed25519 and an ML-DSA-65 signature over
+/// [SignedRequest::hybrid_message], by the two keys of `keys`
+/// ([signing_keys]). [signed_request_headers_with_keys] makes all
+/// six headers.
+///
+/// The ML-DSA-65 key is derived from the private key on every call
+/// (a fraction of a millisecond), and its signature is new every
+/// time, also for the same request.
+///
+/// A request no server could accept ([SignedRequest::check]) is an
+/// error.
+#[cfg(feature = "pki")]
+pub fn sign_request_hybrid(
+  keys: &mogh_pki::EncodedKeyPair,
+  request: &SignedRequest<'_>,
+) -> anyhow::Result<HybridRequestSignature> {
+  request.check()?;
+  let signer =
+    mogh_pki::signature::hybrid::HybridSigner::new(&keys.private)
+      .context("Invalid private key")?;
+  let post_quantum = signer.post_quantum_public_key();
+  let message = request.hybrid_message(
+    signer.public_key().as_str(),
+    post_quantum.fingerprint().as_str(),
+  );
+  let signature = signer
+    .sign(message.as_bytes())
+    .context("Failed to sign the request")?;
+  Ok(HybridRequestSignature {
+    public_key: signer.public_key().as_str().to_string(),
+    post_quantum_public_key: post_quantum.as_str().to_string(),
+    signature,
+  })
+}
+
+/// Verifies the signature of `request` as its headers give it: the
+/// one implementation of what a server checks a signature against,
+/// for the auth server and for whatever stands in for one in a test.
+///
+/// - `public_key`: [API_PUBLIC_KEY_HEADER].
+/// - `post_quantum_public_key`: [API_PQ_PUBLIC_KEY_HEADER], which
+///   says how the request is signed: with it, both signatures over
+///   [SignedRequest::hybrid_message]; without it, the Ed25519
+///   signature over [SignedRequest::message].
+/// - `signature`: [API_SIGNATURE_HEADER].
+///
+/// Returns the fingerprint of the ML-DSA-65 key which signed
+/// (`mogh_pki::pq::PqFingerprint`), `None` for the Ed25519 signature
+/// alone. It proves the holder of the private keys signed this
+/// request, nothing more: whether the public key is one the server
+/// knows, whether the ML-DSA-65 key is the one which goes with it
+/// (its fingerprint, compared with the one kept for the key), and
+/// whether the request is recent and for this server are the
+/// caller's to check.
+///
+/// Each key and signature has one accepted form (canonical base64
+/// of the exact length): another one is refused.
+#[cfg(feature = "pki")]
+pub fn verify_request_signature(
+  request: &SignedRequest<'_>,
+  public_key: &str,
+  post_quantum_public_key: Option<&str>,
+  signature: &str,
+) -> anyhow::Result<Option<mogh_pki::pq::PqFingerprint>> {
+  use mogh_pki::{PkiKind, SpkiPublicKey};
+
+  let parsed =
+    SpkiPublicKey::from_maybe_pem(PkiKind::Signature, public_key)
+      .context("The public key is not an Ed25519 public key")?;
+  if parsed.as_str() != public_key {
+    anyhow::bail!(
+      "The public key is not in the form of a stored public key (base64 spki der)"
+    );
+  }
+  let Some(post_quantum_public_key) = post_quantum_public_key else {
+    mogh_pki::signature::verify(
+      &parsed,
+      request.message().as_bytes(),
+      signature,
+    )?;
+    return Ok(None);
+  };
+  let post_quantum =
+    parse_post_quantum_public_key(post_quantum_public_key)?;
+  let fingerprint = post_quantum.fingerprint();
+  mogh_pki::signature::hybrid::verify(
+    &parsed,
+    &post_quantum,
+    request
+      .hybrid_message(public_key, fingerprint.as_str())
+      .as_bytes(),
+    signature,
+  )?;
+  Ok(Some(fingerprint))
+}
+
+/// The ML-DSA-65 public key of an [API_PQ_PUBLIC_KEY_HEADER], which
+/// has one form: the base64 of its spki der, 2632 characters.
+#[cfg(feature = "pki")]
+pub fn parse_post_quantum_public_key(
+  post_quantum_public_key: &str,
+) -> anyhow::Result<mogh_pki::pq::PqPublicKey> {
+  use mogh_pki::pq::PqPublicKey;
+
+  // Checked before it is decoded: nothing longer is looked at.
+  if post_quantum_public_key.len() != PqPublicKey::ENCODED_LEN {
+    anyhow::bail!(
+      "The post-quantum public key is not an ML-DSA-65 public key (base64 spki der, {} characters)",
+      PqPublicKey::ENCODED_LEN
+    );
+  }
+  let parsed = PqPublicKey::from_maybe_pem(post_quantum_public_key)
+    .context(
+    "The post-quantum public key is not an ML-DSA-65 public key",
+  )?;
+  if parsed.as_str() != post_quantum_public_key {
+    anyhow::bail!(
+      "The post-quantum public key is not in its one form (base64 spki der)"
+    );
+  }
+  Ok(parsed)
 }
 
 /// The key pair of the private key of a signing key (an Ed25519 key,
@@ -407,7 +655,7 @@ pub fn signed_request_headers_for_url(
   method: &str,
   url: &reqwest::Url,
   body: &[u8],
-) -> anyhow::Result<[(&'static str, String); 5]> {
+) -> anyhow::Result<Vec<(&'static str, String)>> {
   signed_request_headers_for_url_with_keys(
     &signing_keys(private_key)?,
     method,
@@ -424,7 +672,7 @@ pub fn signed_request_headers_for_url_with_keys(
   method: &str,
   url: &reqwest::Url,
   body: &[u8],
-) -> anyhow::Result<[(&'static str, String); 5]> {
+) -> anyhow::Result<Vec<(&'static str, String)>> {
   let host = url_origin_host(url)?;
   signed_request_headers_with_keys(
     keys,
@@ -464,7 +712,7 @@ pub fn signed_request_headers(
   method: &str,
   path_and_query: &str,
   body: &[u8],
-) -> anyhow::Result<[(&'static str, String); 5]> {
+) -> anyhow::Result<Vec<(&'static str, String)>> {
   signed_request_headers_with_keys(
     &signing_keys(private_key)?,
     host,
@@ -475,12 +723,12 @@ pub fn signed_request_headers(
 }
 
 /// [signed_request_headers] with the key pair of the private key,
-/// parsed once ([signing_keys]): the five headers of a request made
-/// now, a new timestamp and nonce every call. This is the one
-/// implementation of the signed request headers, which the other
-/// functions call: an app client signing its own requests calls it
-/// (or [signed_request_headers_for_url_with_keys]) rather than
-/// building the headers itself, so it signs as the server verifies.
+/// parsed once ([signing_keys]): the six headers of a request made
+/// now, with a hybrid signature ([SignatureScheme::Hybrid]), a new
+/// timestamp and nonce every call. An app client signing its own
+/// requests calls it (or [signed_request_headers_for_url_with_keys])
+/// rather than building the headers itself, so it signs as the
+/// server verifies.
 ///
 /// A pair of another algorithm (an X25519 key) is an error.
 #[cfg(feature = "pki")]
@@ -490,7 +738,31 @@ pub fn signed_request_headers_with_keys(
   method: &str,
   path_and_query: &str,
   body: &[u8],
-) -> anyhow::Result<[(&'static str, String); 5]> {
+) -> anyhow::Result<Vec<(&'static str, String)>> {
+  signed_request_headers_as(
+    SignatureScheme::Hybrid,
+    keys,
+    host,
+    method,
+    path_and_query,
+    body,
+  )
+}
+
+/// [signed_request_headers_with_keys], signed as `scheme` says: the
+/// six headers of [SignatureScheme::Hybrid], or the five of
+/// [SignatureScheme::Ed25519] for a server which takes no other.
+/// This is the one implementation of the signed request headers,
+/// which the other functions call.
+#[cfg(feature = "pki")]
+pub fn signed_request_headers_as(
+  scheme: SignatureScheme,
+  keys: &mogh_pki::EncodedKeyPair,
+  host: &str,
+  method: &str,
+  path_and_query: &str,
+  body: &[u8],
+) -> anyhow::Result<Vec<(&'static str, String)>> {
   let timestamp = std::time::SystemTime::now()
     .duration_since(std::time::UNIX_EPOCH)
     .context("Failed to get system timestamp")?
@@ -505,18 +777,37 @@ pub fn signed_request_headers_with_keys(
     body,
   };
   request.check()?;
-  let signature = mogh_pki::signature::sign(
-    &keys.private,
-    request.message().as_bytes(),
-  )
-  .context("Failed to sign the request")?;
-  Ok([
-    (API_PUBLIC_KEY_HEADER, keys.public.as_str().to_string()),
-    (API_HOST_HEADER, host.to_string()),
-    (API_TIMESTAMP_HEADER, timestamp.to_string()),
-    (API_NONCE_HEADER, nonce),
-    (API_SIGNATURE_HEADER, signature),
-  ])
+  match scheme {
+    SignatureScheme::Hybrid => {
+      let HybridRequestSignature {
+        public_key,
+        post_quantum_public_key,
+        signature,
+      } = sign_request_hybrid(keys, &request)?;
+      Ok(vec![
+        (API_PUBLIC_KEY_HEADER, public_key),
+        (API_PQ_PUBLIC_KEY_HEADER, post_quantum_public_key),
+        (API_HOST_HEADER, host.to_string()),
+        (API_TIMESTAMP_HEADER, timestamp.to_string()),
+        (API_NONCE_HEADER, nonce),
+        (API_SIGNATURE_HEADER, signature),
+      ])
+    }
+    SignatureScheme::Ed25519 => {
+      let signature = mogh_pki::signature::sign(
+        &keys.private,
+        request.message().as_bytes(),
+      )
+      .context("Failed to sign the request")?;
+      Ok(vec![
+        (API_PUBLIC_KEY_HEADER, keys.public.as_str().to_string()),
+        (API_HOST_HEADER, host.to_string()),
+        (API_TIMESTAMP_HEADER, timestamp.to_string()),
+        (API_NONCE_HEADER, nonce),
+        (API_SIGNATURE_HEADER, signature),
+      ])
+    }
+  }
 }
 
 #[cfg(test)]
@@ -936,10 +1227,55 @@ mod tests {
     .unwrap();
   }
 
+  /// The value of `header` among signed request headers, which hold
+  /// each header once.
+  #[cfg(feature = "pki")]
+  #[track_caller]
+  fn header<'a>(
+    headers: &'a [(&'static str, String)],
+    header: &str,
+  ) -> Option<&'a str> {
+    let mut values = headers
+      .iter()
+      .filter(|(name, _)| *name == header)
+      .map(|(_, value)| value.as_str());
+    let value = values.next();
+    assert!(values.next().is_none(), "{header} is given twice");
+    value
+  }
+
+  /// Verifies signed request headers as a server does
+  /// ([verify_request_signature]) for a `POST` of `body`, and
+  /// returns the fingerprint of the ML-DSA-65 key which signed.
+  #[cfg(feature = "pki")]
+  fn verify_headers(
+    headers: &[(&'static str, String)],
+    path_and_query: &str,
+    body: &[u8],
+  ) -> anyhow::Result<Option<String>> {
+    let value = |name| header(headers, name).unwrap();
+    verify_request_signature(
+      &SignedRequest {
+        host: value(API_HOST_HEADER),
+        method: "POST",
+        path_and_query,
+        timestamp: value(API_TIMESTAMP_HEADER).parse().unwrap(),
+        nonce: value(API_NONCE_HEADER),
+        body,
+      },
+      value(API_PUBLIC_KEY_HEADER),
+      header(headers, API_PQ_PUBLIC_KEY_HEADER),
+      value(API_SIGNATURE_HEADER),
+    )
+    .map(|fingerprint| {
+      fingerprint.map(mogh_pki::pq::PqFingerprint::into_inner)
+    })
+  }
+
   #[cfg(feature = "pki")]
   #[test]
   fn test_signed_request_headers() {
-    use mogh_pki::{EncodedKeyPair, PkiKind, SpkiPublicKey};
+    use mogh_pki::{EncodedKeyPair, PkiKind};
 
     let client =
       EncodedKeyPair::generate(PkiKind::Signature).unwrap();
@@ -953,47 +1289,63 @@ mod tests {
       )
       .unwrap()
     };
-    let [
-      (public_key_header, public_key),
-      (host_header, host),
-      (timestamp_header, timestamp),
-      (nonce_header, nonce),
-      (signature_header, signature),
-    ] = headers();
-    assert_eq!(public_key_header, "x-api-public-key");
-    assert_eq!(host_header, "x-api-host");
-    assert_eq!(host, "example.com");
-    assert_eq!(timestamp_header, "x-api-timestamp");
-    assert_eq!(nonce_header, "x-api-nonce");
-    assert_eq!(signature_header, "x-api-signature");
-    assert_eq!(public_key, client.public());
-    let timestamp = timestamp.parse::<i64>().unwrap();
+    let signed = headers();
+    // The six headers of a hybrid signature, each once.
+    assert_eq!(
+      signed.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+      [
+        "x-api-public-key",
+        "x-api-pq-public-key",
+        "x-api-host",
+        "x-api-timestamp",
+        "x-api-nonce",
+        "x-api-signature",
+      ]
+    );
+    let value = |name| header(&signed, name).unwrap();
+    assert_eq!(value(API_PUBLIC_KEY_HEADER), client.public());
+    assert_eq!(value(API_HOST_HEADER), "example.com");
+    let timestamp =
+      value(API_TIMESTAMP_HEADER).parse::<i64>().unwrap();
     assert!(timestamp > 1_700_000_000_000);
-    assert!(valid_nonce(&nonce));
+    let nonce = value(API_NONCE_HEADER);
+    assert!(valid_nonce(nonce));
     assert_eq!(nonce.len(), 32);
+    // What a proxy or a server has to let through: the two long
+    // headers, well under the 8 KiB a header line usually gets.
+    assert_eq!(value(API_PQ_PUBLIC_KEY_HEADER).len(), 2632);
+    assert_eq!(value(API_SIGNATURE_HEADER).len(), 4500);
 
-    // They verify as the request they were made for.
-    mogh_pki::signature::verify(
-      &SpkiPublicKey::from(public_key),
-      SignedRequest {
-        host: "example.com",
-        method: "POST",
-        path_and_query: "/read",
-        timestamp,
-        nonce: &nonce,
-        body: b"{}",
-      }
-      .message()
-      .as_bytes(),
-      &signature,
-    )
-    .unwrap();
+    // They verify as the request they were made for, by both keys
+    // of the private key.
+    let fingerprint =
+      verify_headers(&signed, "/read", b"{}").unwrap().unwrap();
+    assert_eq!(
+      fingerprint,
+      client
+        .hybrid_public_key(PkiKind::Signature)
+        .unwrap()
+        .post_quantum
+        .unwrap()
+        .into_inner()
+    );
+    // And as no other.
+    assert!(verify_headers(&signed, "/write", b"{}").is_err());
+    assert!(verify_headers(&signed, "/read", b"{ }").is_err());
 
     // Every call has its own nonce, and so its own signature, also
     // within the same millisecond.
-    let [_, _, _, (_, other_nonce), (_, other_signature)] = headers();
-    assert_ne!(other_nonce, nonce);
-    assert_ne!(other_signature, signature);
+    let other = headers();
+    assert_ne!(header(&other, API_NONCE_HEADER).unwrap(), nonce);
+    assert_ne!(
+      header(&other, API_SIGNATURE_HEADER),
+      header(&signed, API_SIGNATURE_HEADER)
+    );
+    // The keys are the same every time.
+    assert_eq!(
+      header(&other, API_PQ_PUBLIC_KEY_HEADER),
+      header(&signed, API_PQ_PUBLIC_KEY_HEADER)
+    );
   }
 
   /// The key pair parsed once signs as the private key does, and is
@@ -1001,43 +1353,27 @@ mod tests {
   #[cfg(feature = "pki")]
   #[test]
   fn test_signed_request_headers_with_keys() {
-    use mogh_pki::{EncodedKeyPair, PkiKind, SpkiPublicKey};
+    use mogh_pki::{EncodedKeyPair, PkiKind};
 
     let client =
       EncodedKeyPair::generate(PkiKind::Signature).unwrap();
     let keys = signing_keys(client.private()).unwrap();
     assert_eq!(keys.public.as_str(), client.public());
 
-    let verify = |headers: [(&'static str, String); 5],
+    let verify = |headers: Vec<(&'static str, String)>,
                   host: &str,
                   path_and_query: &str| {
-      let [
-        (API_PUBLIC_KEY_HEADER, public_key),
-        (API_HOST_HEADER, signed_host),
-        (API_TIMESTAMP_HEADER, timestamp),
-        (API_NONCE_HEADER, nonce),
-        (API_SIGNATURE_HEADER, signature),
-      ] = headers
-      else {
-        panic!("The headers are not the five in their order");
-      };
-      assert_eq!(public_key, client.public());
-      assert_eq!(signed_host, host);
-      mogh_pki::signature::verify(
-        &SpkiPublicKey::from(public_key),
-        SignedRequest {
-          host,
-          method: "POST",
-          path_and_query,
-          timestamp: timestamp.parse().unwrap(),
-          nonce: &nonce,
-          body: b"{}",
-        }
-        .message()
-        .as_bytes(),
-        &signature,
-      )
-      .unwrap();
+      assert_eq!(headers.len(), 6);
+      assert_eq!(
+        header(&headers, API_PUBLIC_KEY_HEADER),
+        Some(client.public())
+      );
+      assert_eq!(header(&headers, API_HOST_HEADER), Some(host));
+      assert!(
+        verify_headers(&headers, path_and_query, b"{}")
+          .unwrap()
+          .is_some()
+      );
     };
     verify(
       signed_request_headers_with_keys(
@@ -1065,27 +1401,32 @@ mod tests {
 
     // A pair of another algorithm is an error, not a panic.
     let x25519 = EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
-    assert!(
-      signed_request_headers_with_keys(
-        &x25519,
-        "example.com",
-        "POST",
-        "/read",
-        b"",
-      )
-      .is_err()
-    );
-    // What no server could accept is not signed.
-    assert!(
-      signed_request_headers_with_keys(
-        &keys,
-        "https://example.com",
-        "POST",
-        "/read",
-        b"",
-      )
-      .is_err()
-    );
+    for scheme in [SignatureScheme::Hybrid, SignatureScheme::Ed25519]
+    {
+      assert!(
+        signed_request_headers_as(
+          scheme,
+          &x25519,
+          "example.com",
+          "POST",
+          "/read",
+          b"",
+        )
+        .is_err()
+      );
+      // What no server could accept is not signed.
+      assert!(
+        signed_request_headers_as(
+          scheme,
+          &keys,
+          "https://example.com",
+          "POST",
+          "/read",
+          b"",
+        )
+        .is_err()
+      );
+    }
     // No key file path is taken for a key.
     let Err(err) = signing_keys("file:/keys/signing.key") else {
       panic!("A key file path was taken for a key");
@@ -1093,12 +1434,338 @@ mod tests {
     assert!(format!("{err:#}").contains("path of a key file"));
   }
 
+  /// The Ed25519 signature alone, for a server which takes no
+  /// other: the five headers there were before 12.
+  #[cfg(feature = "pki")]
+  #[test]
+  fn test_signed_request_headers_as_ed25519() {
+    use mogh_pki::{EncodedKeyPair, PkiKind, SpkiPublicKey};
+
+    assert_eq!(SignatureScheme::default(), SignatureScheme::Hybrid);
+    assert_eq!(SignatureScheme::Ed25519.version(), "MOGH1-ED25519");
+    assert_eq!(
+      SignatureScheme::Hybrid.version(),
+      "MOGH2-ED25519-MLDSA65"
+    );
+
+    let keys = EncodedKeyPair::generate(PkiKind::Signature).unwrap();
+    let signed = signed_request_headers_as(
+      SignatureScheme::Ed25519,
+      &keys,
+      "example.com",
+      "POST",
+      "/read",
+      b"{}",
+    )
+    .unwrap();
+    assert_eq!(
+      signed.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+      [
+        "x-api-public-key",
+        "x-api-host",
+        "x-api-timestamp",
+        "x-api-nonce",
+        "x-api-signature",
+      ]
+    );
+    let value = |name| header(&signed, name).unwrap();
+    assert_eq!(value(API_SIGNATURE_HEADER).len(), 88);
+    // The signature of the message as it was before 12.
+    mogh_pki::signature::verify(
+      &SpkiPublicKey::from(value(API_PUBLIC_KEY_HEADER).to_string()),
+      SignedRequest {
+        host: "example.com",
+        method: "POST",
+        path_and_query: "/read",
+        timestamp: value(API_TIMESTAMP_HEADER).parse().unwrap(),
+        nonce: value(API_NONCE_HEADER),
+        body: b"{}",
+      }
+      .message()
+      .as_bytes(),
+      value(API_SIGNATURE_HEADER),
+    )
+    .unwrap();
+    // No ML-DSA-65 key signed.
+    assert_eq!(
+      verify_headers(&signed, "/read", b"{}").unwrap(),
+      None
+    );
+  }
+
+  #[cfg(feature = "pki")]
+  #[test]
+  fn test_hybrid_message_format_is_stable() {
+    let public_key =
+      "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=";
+    let fingerprint = "LGZTg0UHCkNViPgfYef7dxuKnwTCAN2hye+H65uG+LM=";
+    let hybrid = request("POST", "/auth/manage?x=1", b"")
+      .hybrid_message(public_key, fingerprint);
+    assert_eq!(
+      hybrid,
+      format!(
+        "MOGH2-ED25519-MLDSA65\n{public_key}\n{fingerprint}\nexample.com\nPOST\n/auth/manage?x=1\n1234\n{NONCE}\n{EMPTY_SHA256}"
+      )
+    );
+    assert_eq!(hybrid.lines().count(), 9);
+    // The rest is the request as the Ed25519 signature alone covers
+    // it, under another first line.
+    let classical =
+      request("POST", "/auth/manage?x=1", b"").message();
+    assert_eq!(
+      hybrid.lines().skip(3).collect::<Vec<_>>(),
+      classical.lines().skip(1).collect::<Vec<_>>()
+    );
+    assert_ne!(hybrid.lines().next(), classical.lines().next());
+  }
+
+  /// A request signed with the example key of RFC 8410 by other
+  /// implementations: the Ed25519 half by openssl (`openssl pkeyutl
+  /// -sign -rawin`), the ML-DSA-65 half by Go (`crypto/mldsa`) and
+  /// by WebCrypto (node). openssl 3.5 verifies both halves too, with
+  /// the ML-DSA-65 key it makes from the derived seed.
+  #[cfg(feature = "pki")]
+  #[test]
+  fn test_hybrid_signature_vector() {
+    use mogh_pki::{EncodedKeyPair, PkiKind};
+
+    let private_key = "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC";
+    let public_key =
+      "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=";
+    let fingerprint = "LGZTg0UHCkNViPgfYef7dxuKnwTCAN2hye+H65uG+LM=";
+    let request = SignedRequest {
+      host: "example.com",
+      method: "POST",
+      path_and_query: "/read?x=1",
+      timestamp: 1718000000000,
+      nonce: NONCE,
+      body: br#"{"type":"GetUserId","params":{}}"#,
+    };
+    assert_eq!(
+      request.hybrid_message(public_key, fingerprint),
+      "MOGH2-ED25519-MLDSA65\nMCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=\nLGZTg0UHCkNViPgfYef7dxuKnwTCAN2hye+H65uG+LM=\nexample.com\nPOST\n/read?x=1\n1718000000000\n0123456789abcdef0123456789abcdef\n1063e6f54ccbb0c3e238533021c0952c1cd6c646f177a3bd44b396d640d8a0d8"
+    );
+    // The Ed25519 half is the same from every implementation: 64
+    // bytes, 86 characters without the padding.
+    let ed25519 = "XuZkbiL/JDk686Ke5E5SLjugNxWD7WPG/uw3wNxqY2StBXUj/eepW6EH/XfFrlC7ehLjjqXapVO2jTlYbtVSBQ";
+
+    let keys = signing_keys(private_key).unwrap();
+    let ours = sign_request_hybrid(&keys, &request).unwrap();
+    assert_eq!(ours.public_key, public_key);
+    assert_eq!(
+      mogh_pki::pq::PqPublicKey::from(
+        ours.post_quantum_public_key.clone()
+      )
+      .fingerprint()
+      .as_str(),
+      fingerprint
+    );
+    assert_eq!(
+      EncodedKeyPair::from_private_key(
+        PkiKind::Signature,
+        private_key
+      )
+      .unwrap()
+      .hybrid_public_key(PkiKind::Signature)
+      .unwrap()
+      .to_string(),
+      format!("{public_key}.{fingerprint}")
+    );
+
+    for (name, signature) in [
+      ("ours", ours.signature.as_str()),
+      ("go", include_str!("vectors/hybrid_request.go.b64")),
+      (
+        "webcrypto",
+        include_str!("vectors/hybrid_request.webcrypto.b64"),
+      ),
+    ] {
+      let signature = signature.trim();
+      assert_eq!(signature.len(), 4500, "{name}");
+      // 64 bytes are 85 characters and a third: the next one also
+      // holds bits of the ML-DSA-65 half.
+      assert!(signature.starts_with(&ed25519[..85]), "{name}");
+      let proved = verify_request_signature(
+        &request,
+        public_key,
+        Some(&ours.post_quantum_public_key),
+        signature,
+      )
+      .unwrap_or_else(|e| panic!("{name}: {e:#}"));
+      assert_eq!(
+        proved
+          .map(|fingerprint| fingerprint.into_inner())
+          .as_deref(),
+        Some(fingerprint),
+        "{name}"
+      );
+    }
+  }
+
+  /// What the headers say is what is verified: a hybrid signature
+  /// only with its ML-DSA-65 key, the Ed25519 one only without, and
+  /// neither as the other.
+  #[cfg(feature = "pki")]
+  #[test]
+  fn test_verify_request_signature() {
+    use mogh_pki::{EncodedKeyPair, PkiKind};
+
+    let keys = EncodedKeyPair::generate(PkiKind::Signature).unwrap();
+    let other = EncodedKeyPair::generate(PkiKind::Signature).unwrap();
+    let signed = request("POST", "/read", b"{}");
+    let hybrid = sign_request_hybrid(&keys, &signed).unwrap();
+    let other_hybrid = sign_request_hybrid(&other, &signed).unwrap();
+    let classical = sign_request(keys.private(), &signed).unwrap();
+    let fingerprint = keys
+      .hybrid_public_key(PkiKind::Signature)
+      .unwrap()
+      .post_quantum
+      .unwrap();
+
+    let verify = |public_key: &str,
+                  post_quantum: Option<&str>,
+                  signature: &str| {
+      verify_request_signature(
+        &signed,
+        public_key,
+        post_quantum,
+        signature,
+      )
+    };
+
+    assert_eq!(
+      verify(
+        keys.public(),
+        Some(&hybrid.post_quantum_public_key),
+        &hybrid.signature
+      )
+      .unwrap(),
+      Some(fingerprint)
+    );
+    assert_eq!(
+      verify(keys.public(), None, &classical).unwrap(),
+      None
+    );
+
+    // Without the ML-DSA-65 key the hybrid signature is none, and
+    // with it the Ed25519 signature alone isn't one either: whoever
+    // takes the header away, or adds one, gets nowhere.
+    assert!(verify(keys.public(), None, &hybrid.signature).is_err());
+    assert!(
+      verify(
+        keys.public(),
+        Some(&hybrid.post_quantum_public_key),
+        &classical
+      )
+      .is_err()
+    );
+    // The Ed25519 half of the hybrid signature is no signature of
+    // the request without the ML-DSA-65 key.
+    let ed25519_half = {
+      use data_encoding::BASE64;
+      let bytes = BASE64.decode(hybrid.signature.as_bytes()).unwrap();
+      assert_eq!(
+        bytes.len(),
+        mogh_pki::signature::hybrid::SIGNATURE_LEN
+      );
+      BASE64.encode(&bytes[..64])
+    };
+    assert!(verify(keys.public(), None, &ed25519_half).is_err());
+
+    // Another ML-DSA-65 key beside the Ed25519 key (as whoever found
+    // the Ed25519 private key would put their own): the Ed25519 half
+    // doesn't verify, it signed the fingerprint of the real one. And
+    // their whole signature verifies, as their key: with another
+    // fingerprint than the server keeps.
+    assert!(
+      verify(
+        keys.public(),
+        Some(&other_hybrid.post_quantum_public_key),
+        &hybrid.signature
+      )
+      .is_err()
+    );
+    assert!(
+      verify(
+        keys.public(),
+        Some(&other_hybrid.post_quantum_public_key),
+        &other_hybrid.signature
+      )
+      .is_err()
+    );
+    // Another request, another Ed25519 key.
+    assert!(
+      verify_request_signature(
+        &request("POST", "/write", b"{}"),
+        keys.public(),
+        Some(&hybrid.post_quantum_public_key),
+        &hybrid.signature
+      )
+      .is_err()
+    );
+    assert!(
+      verify(
+        other.public(),
+        Some(&hybrid.post_quantum_public_key),
+        &hybrid.signature
+      )
+      .is_err()
+    );
+
+    // Each header has one form.
+    let pem = keys.public.as_pem();
+    let spaced_key = format!(" {}", keys.public());
+    let post_quantum_pem = mogh_pki::pq::PqPublicKey::from(
+      hybrid.post_quantum_public_key.clone(),
+    )
+    .as_pem();
+    let spaced_post_quantum =
+      format!("{} ", hybrid.post_quantum_public_key);
+    for (public_key, post_quantum, signature) in [
+      (pem.as_str(), None, classical.as_str()),
+      (spaced_key.as_str(), None, classical.as_str()),
+      (
+        keys.public(),
+        Some(post_quantum_pem.as_str()),
+        hybrid.signature.as_str(),
+      ),
+      (
+        keys.public(),
+        Some(spaced_post_quantum.as_str()),
+        hybrid.signature.as_str(),
+      ),
+      (keys.public(), Some(""), hybrid.signature.as_str()),
+      (
+        keys.public(),
+        Some(keys.public()),
+        hybrid.signature.as_str(),
+      ),
+      ("", None, classical.as_str()),
+      (keys.public(), None, ""),
+    ] {
+      assert!(
+        verify(public_key, post_quantum, signature).is_err(),
+        "{public_key:?} {:?}",
+        post_quantum.map(str::len)
+      );
+    }
+    assert!(
+      parse_post_quantum_public_key(&post_quantum_pem).is_err()
+    );
+    assert_eq!(
+      parse_post_quantum_public_key(&hybrid.post_quantum_public_key)
+        .unwrap()
+        .as_str(),
+      hybrid.post_quantum_public_key
+    );
+  }
+
   /// Signed for where the request goes: the host, path and query of
   /// its url.
   #[cfg(feature = "pki")]
   #[test]
   fn test_signed_request_headers_for_url() {
-    use mogh_pki::{EncodedKeyPair, PkiKind, SpkiPublicKey};
+    use mogh_pki::{EncodedKeyPair, PkiKind};
 
     let client =
       EncodedKeyPair::generate(PkiKind::Signature).unwrap();
@@ -1120,35 +1787,21 @@ mod tests {
       ),
     ] {
       let url = reqwest::Url::parse(url).unwrap();
-      let [
-        (_, public_key),
-        (_, signed_host),
-        (_, timestamp),
-        (_, nonce),
-        (_, signature),
-      ] = signed_request_headers_for_url(
+      let signed = signed_request_headers_for_url(
         client.private(),
         "POST",
         &url,
         b"{}",
       )
       .unwrap();
-      assert_eq!(signed_host, host, "{url}");
-      mogh_pki::signature::verify(
-        &SpkiPublicKey::from(public_key),
-        SignedRequest {
-          host,
-          method: "POST",
-          path_and_query,
-          timestamp: timestamp.parse().unwrap(),
-          nonce: &nonce,
-          body: b"{}",
-        }
-        .message()
-        .as_bytes(),
-        &signature,
-      )
-      .unwrap_or_else(|e| panic!("{url}: {e:#}"));
+      assert_eq!(
+        header(&signed, API_HOST_HEADER),
+        Some(host),
+        "{url}"
+      );
+      verify_headers(&signed, path_and_query, b"{}")
+        .unwrap_or_else(|e| panic!("{url}: {e:#}"))
+        .unwrap();
     }
     // No url a signed request is sent to.
     for url in [

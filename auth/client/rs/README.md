@@ -96,8 +96,16 @@ async fn login_options() -> anyhow::Result<GetLoginOptionsResponse> {
   instead of a secret), see the `signature` module. A client parses the
   private key once (`signature::signing_keys`) and signs each request with
   `signed_request_headers_with_keys` (or `_for_url_with_keys`): the one
-  implementation of the five headers, which app clients use rather than
-  building them themselves.
+  implementation of the signed request headers, which app clients use rather
+  than building them themselves. A request is signed twice, by the Ed25519
+  key and by the ML-DSA-65 key derived from the same private key (six
+  headers, about 7 KB): a server keeps the fingerprint of the second key with
+  the signing key, and from then on a quantum computer which finds the
+  Ed25519 private key can't sign as the client. It needs a server on 12 or
+  later: for an older one, `signed_request_headers_as` (and
+  `SignedPost::scheme`) sign with `SignatureScheme::Ed25519` alone. The
+  feature brings aws-lc-rs (`mogh_pki`'s `hybrid` feature), which reqwest
+  with rustls links as well.
 - `utoipa`: the OpenAPI schemas of the api types, and the spec
   `openapi::MoghAuthApi`.
 

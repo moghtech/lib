@@ -16,6 +16,52 @@ pub fn empty_or_redacted(src: &str) -> String {
   }
 }
 
+/// Which requests signed with a signing key a server takes without
+/// the post-quantum signature (see [crate::signature]): one signed
+/// with the Ed25519 key alone, which whoever finds that private key
+/// from its public key (a quantum computer) can make too.
+///
+/// A key is enrolled once the server keeps the fingerprint of its
+/// ML-DSA-65 key: from its registration (a public key given as
+/// `<public key>.<fingerprint>`), or from the first request it
+/// signed with both keys. Whatever this says, a request signed with
+/// another ML-DSA-65 key than the one kept for its key is refused.
+#[typeshare]
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  PartialEq,
+  Eq,
+  Hash,
+  Default,
+  Serialize,
+  Deserialize,
+  Display,
+  EnumString,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case", ascii_case_insensitive)]
+pub enum PostQuantumSignatures {
+  /// The Ed25519 signature alone is taken from every key, also an
+  /// enrolled one: for a transition in which some clients of a key
+  /// can't make the post-quantum signature.
+  Optional,
+  /// An enrolled key has to sign with both keys. A key which is not
+  /// enrolled is taken with the Ed25519 signature alone, until its
+  /// first request signed with both. The default.
+  #[default]
+  Enrolled,
+  /// Only enrolled keys are taken, signing with both keys: nothing
+  /// is left which the Ed25519 key alone is good for. A key which is
+  /// not enrolled is refused (also where it signs with both: its
+  /// first such request would enroll whichever ML-DSA-65 key came
+  /// with it), and a new key is registered with its fingerprint.
+  /// For once every key in use is enrolled.
+  Required,
+}
+
 /// The kind of an external login provider.
 #[typeshare]
 #[derive(

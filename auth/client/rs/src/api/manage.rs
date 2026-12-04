@@ -1193,7 +1193,20 @@ pub struct CreateSigningKey {
 
   /// Optionally provide a pre-existing public key: an Ed25519
   /// key (spki, base64 or pem). Otherwise, a private key will be
-  /// generated and returned in the response
+  /// generated and returned in the response.
+  ///
+  /// Given as `<public key>.<fingerprint>` (the fingerprint of the
+  /// ML-DSA-65 key which goes with the private key, as the client
+  /// holding it prints the public key), the key is enrolled from the
+  /// start: its requests have to carry the post-quantum signature
+  /// too. Without the fingerprint it is enrolled by the first
+  /// request it signs with both keys which the server accepts.
+  ///
+  /// A generated key's private key (the Ed25519 seed its ML-DSA-65
+  /// key is derived from) travels in the response, so it is as
+  /// secret as the connection which delivered it: a key which should
+  /// hold against a quantum computer is made on the client and
+  /// registered as `<public key>.<fingerprint>`.
   #[serde(default)]
   pub public_key: String,
 }

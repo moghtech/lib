@@ -357,6 +357,11 @@ pub struct SignedPost<'a> {
   /// `Authorization: Basic`). The credentials the server takes over
   /// the signature are refused (`carries_other_credentials`).
   pub headers: reqwest::header::HeaderMap,
+  /// How it is signed: with the Ed25519 and the ML-DSA-65 key
+  /// ([SignatureScheme::Hybrid][crate::signature::SignatureScheme::Hybrid])
+  /// by default. Set the Ed25519 signature alone for a server before
+  /// 12, which takes no other.
+  pub scheme: crate::signature::SignatureScheme,
 }
 
 /// The error for a signed request which carries other credentials.
@@ -410,6 +415,7 @@ impl<'a> SignedPost<'a> {
       body: serde_json::to_vec(body)
         .context("Failed to serialize the request body")?,
       headers: Default::default(),
+      scheme: Default::default(),
     })
   }
 
@@ -428,7 +434,8 @@ impl<'a> SignedPost<'a> {
       HeaderValue::from_static("application/json"),
     );
     headers.extend(self.headers.clone());
-    let signed = crate::signature::signed_request_headers_with_keys(
+    let signed = crate::signature::signed_request_headers_as(
+      self.scheme,
       self.keys,
       &self.host,
       "POST",
@@ -1233,8 +1240,9 @@ mod tests {
     body: &serde_json::Value,
   ) {
     use crate::signature::{
-      API_HOST_HEADER, API_NONCE_HEADER, API_PUBLIC_KEY_HEADER,
-      API_SIGNATURE_HEADER, API_TIMESTAMP_HEADER, SignedRequest,
+      API_HOST_HEADER, API_NONCE_HEADER, API_PQ_PUBLIC_KEY_HEADER,
+      API_PUBLIC_KEY_HEADER, API_SIGNATURE_HEADER,
+      API_TIMESTAMP_HEADER, SignedRequest, verify_request_signature,
     };
     assert_eq!(
       received
@@ -1266,9 +1274,10 @@ mod tests {
       );
       assert_eq!(request.header(API_HOST_HEADER), Some(host));
       let nonce = request.header(API_NONCE_HEADER).unwrap();
-      mogh_pki::signature::verify(
-        &keys.public,
-        SignedRequest {
+      // As a server verifies it: signed with both keys of the
+      // private key.
+      let post_quantum = verify_request_signature(
+        &SignedRequest {
           host,
           method: "POST",
           path_and_query: path,
@@ -1279,12 +1288,20 @@ mod tests {
             .unwrap(),
           nonce,
           body: &request.body,
-        }
-        .message()
-        .as_bytes(),
+        },
+        request.header(API_PUBLIC_KEY_HEADER).unwrap(),
+        request.header(API_PQ_PUBLIC_KEY_HEADER),
         request.header(API_SIGNATURE_HEADER).unwrap(),
       )
       .unwrap();
+      assert_eq!(
+        post_quantum,
+        keys
+          .hybrid_public_key(mogh_pki::PkiKind::Signature)
+          .unwrap()
+          .post_quantum
+      );
+      assert!(post_quantum.is_some());
       nonces.push(nonce.to_string());
     }
     // Signed anew, never sent again as it was.
