@@ -1,5 +1,6 @@
 import {
   ActionIcon,
+  Badge,
   Button,
   Group,
   List,
@@ -7,6 +8,7 @@ import {
   Stack,
   Text,
   TextInput,
+  Tooltip,
 } from "@mantine/core";
 import { useDisclosure } from "@mantine/hooks";
 import type {
@@ -15,7 +17,7 @@ import type {
   RowSelectionState,
   SortingState,
 } from "@tanstack/react-table";
-import { Pencil, Save, Trash2 } from "lucide-react";
+import { Pencil, Save, ShieldCheck, Trash2 } from "lucide-react";
 import {
   type Dispatch,
   type ReactNode,
@@ -31,6 +33,7 @@ import {
   type Timestamp,
   credentialNameError,
   expiryMs,
+  postQuantumEnrolled,
   timestampMs,
 } from "../credential-key";
 import { CidrWhitelistCell } from "./cidr-whitelist-input";
@@ -56,6 +59,10 @@ export interface CredentialKeysTableProps<T extends CredentialKey> {
   loading?: boolean;
   /** The kind's own column: the api key, or the public key. */
   keyColumn: CredentialKeyColumn<T>;
+  /** Signing keys: a column after `keyColumn` showing whether each
+   * key is enrolled with its post-quantum key (its `post_quantum`,
+   * [PostQuantumStatus]). */
+  postQuantumColumn?: boolean;
   /** The sortable columns' ids. Default: [CREDENTIAL_KEY_SORT_BY],
    * the rows sorted by the table itself. An app sorting server side
    * passes its request's sort keys, and `tableSortProps`
@@ -101,6 +108,7 @@ export function CredentialKeysTable<T extends CredentialKey>({
   data,
   loading,
   keyColumn,
+  postQuantumColumn,
   sortBy = CREDENTIAL_KEY_SORT_BY,
   tableSortProps,
   selection,
@@ -147,6 +155,22 @@ export function CredentialKeysTable<T extends CredentialKey>({
         ),
       },
       keyColumn,
+      ...(postQuantumColumn
+        ? [
+            {
+              // Never wrapped at its hyphen: the header's line clamp
+              // would cut it to "Post-…" in a crowded table.
+              header: () => (
+                <span style={{ whiteSpace: "nowrap" }}>Post-Quantum</span>
+              ),
+              id: "post_quantum",
+              enableSorting: false,
+              cell: ({ row }) => (
+                <PostQuantumStatus fingerprint={row.original.post_quantum} />
+              ),
+            } satisfies CredentialKeyColumn<T>,
+          ]
+        : []),
       {
         header: ({ column }) => (
           <SortableHeader column={column} title="Enabled" sortDescFirst />
@@ -199,7 +223,7 @@ export function CredentialKeysTable<T extends CredentialKey>({
         (key) => key.updated_at,
       ),
     ],
-    [keyColumn, nameError, sortBy, update],
+    [keyColumn, postQuantumColumn, nameError, sortBy, update],
   );
 
   return (
@@ -236,6 +260,47 @@ export function CredentialKeysTable<T extends CredentialKey>({
         columns={columns}
       />
     </Stack>
+  );
+}
+
+/** Whether a signing key is enrolled with its post-quantum key
+ * (`fingerprint`, its [CredentialKey.post_quantum]): a small badge,
+ * what it means on hover. For the table's `postQuantumColumn`, and an
+ * app's own listing of signing keys. The badge keeps its whole text
+ * in a crowded table (it is as wide as its text, never cut short),
+ * and the tooltip wraps the fingerprint, which has no space to break
+ * at. */
+export function PostQuantumStatus({
+  fingerprint,
+}: {
+  fingerprint: string | null | undefined;
+}) {
+  const enrolled = postQuantumEnrolled({ post_quantum: fingerprint });
+  return (
+    <Tooltip
+      multiline
+      w={300}
+      openDelay={300}
+      styles={{ tooltip: { overflowWrap: "anywhere" } }}
+      label={
+        enrolled
+          ? `Registered with its post-quantum key (ML-DSA-65, fingerprint ${fingerprint}): requests must be signed with both keys.`
+          : "Requests signed with Ed25519 alone are taken until its first request signed with both keys."
+      }
+    >
+      <Badge
+        variant="light"
+        color={enrolled ? "green" : "gray"}
+        size="sm"
+        leftSection={enrolled ? <ShieldCheck size="0.8rem" /> : undefined}
+        // A badge shrinks with its cell (its label cut with an
+        // ellipsis): this one is as wide as its text.
+        miw="max-content"
+        data-testid="post-quantum-status"
+      >
+        {enrolled ? "Enrolled" : "Not enrolled"}
+      </Badge>
+    </Tooltip>
   );
 }
 

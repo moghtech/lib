@@ -204,4 +204,54 @@ describe("CredentialKeysTable", () => {
     expect(screen.queryByText("ci")).toBeNull();
     expect(screen.queryByText("No name")).toBeNull();
   });
+
+  it("shows whether signing keys are enrolled with their post-quantum key", async () => {
+    const fingerprint = "LGZTg0UHCkNViPgfYef7dxuKnwTCAN2hye+H65uG+LM=";
+    const keys: ApiKeyRow[] = [
+      { ...KEYS[0], post_quantum: fingerprint },
+      { ...KEYS[1], post_quantum: null },
+      // An app whose records leave the field out.
+      KEYS[2],
+    ];
+    const { unmount } = renderWithProviders(
+      <CredentialKeysTable
+        entity="Signing Key"
+        tableKey="test-signing-keys"
+        data={keys}
+        keyColumn={{ header: "Public Key", id: "key", accessorKey: "key" }}
+        postQuantumColumn
+        update={vi.fn(async () => {})}
+        onDelete={vi.fn(async () => {})}
+      />,
+    );
+    expect(screen.getByText("Post-Quantum")).toBeTruthy();
+    const status = (name: string) =>
+      within(row(name)).getByTestId("post-quantum-status");
+    expect(status("ci").textContent).toBe("Enrolled");
+    expect(status("laptop").textContent).toBe("Not enrolled");
+    expect(status("No name").textContent).toBe("Not enrolled");
+    // In a crowded table, the header doesn't wrap at its hyphen (the
+    // header's line clamp cut it to "Post-…"), and a badge is as wide
+    // as its text rather than its cell (cut to "Enrol…").
+    expect(screen.getByText("Post-Quantum").style.whiteSpace).toBe("nowrap");
+    expect(status("ci").style.minWidth).toBe("max-content");
+    // What it means, on hover, the fingerprint wrapped in the box.
+    fireEvent.mouseEnter(status("ci"));
+    const enrolled = await screen.findByText(
+      /requests must be signed with both keys/,
+    );
+    expect(enrolled.textContent).toContain(fingerprint);
+    expect(screen.getByRole("tooltip").style.overflowWrap).toBe("anywhere");
+    fireEvent.mouseEnter(status("laptop"));
+    expect(
+      await screen.findByText(
+        /signed with Ed25519 alone are taken until its first request signed with both keys/,
+      ),
+    ).toBeTruthy();
+    unmount();
+    // Api keys have none.
+    renderWithProviders(<Table />);
+    expect(screen.queryByText("Post-Quantum")).toBeNull();
+    expect(screen.queryByTestId("post-quantum-status")).toBeNull();
+  });
 });

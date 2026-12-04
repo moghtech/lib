@@ -226,9 +226,26 @@ passkeyEnrolled, externalSkip2fa, linkedLogins }` and keeps its own
   `selection`. `nameError` is the rename rule (`credentialNameError`:
   at most 200 characters, blank refused unless `required: false`).
   `CidrWhitelistInput` is the create forms' input of the same list.
+  For signing keys, `postQuantumColumn` adds a column after `keyColumn`
+  showing whether each key is enrolled with its post-quantum key (the
+  row's `post_quantum`, the fingerprint the server keeps: mogh_auth
+  12), as a small badge which tells on hover what it means
+  (`PostQuantumStatus`, also for an app's own listing).
 - `signing-key.ts` tells public keys apart (`publicKeyExcerpt`) and
   checks a pasted one before it is sent (`publicKeyError`, with the
   app's `publicKeyHints(keyFile)`, `publicKeyValue`, `isPrivateKey`).
+  A public key may be followed by `.` and the fingerprint of its
+  post-quantum key (`<public key>.<fingerprint>`, as the client
+  holding the private key prints it: the UI can't tell it from the
+  public key), which registers the key enrolled: `publicKeyValue`
+  sends it after the base64 SPKI, `publicKeyError` refuses a
+  fingerprint which isn't 44 characters of canonical base64
+  (`isPostQuantumFingerprint`, `splitHybridPublicKey`) with the hints'
+  `fingerprint`, and the SHA-256 of nothing (`FINGERPRINT_OF_NOTHING`,
+  what a recipe prints when its ML-DSA-65 step failed, which the
+  server refuses too) saying so (`FINGERPRINT_OF_NOTHING_HINT`).
+  `PUBLIC_KEY_FINGERPRINT_DESCRIPTION` is a line for a form's
+  description of the field.
 - `useKeyListener` / `useShiftKeyListener` / `useCtrlKeyListener`: a
   handler returning `false` declines the press, which then keeps its
   browser default (eg. Enter on a focused button).
@@ -238,7 +255,9 @@ passkeyEnrolled, externalSkip2fa, linkedLogins }` and keeps its own
   `setAuthUrl`. `useSupporter({ app, releaseDate, rootKeys })` asks
   for the key in use once per page load and verifies it in the browser
   under `rootKeys`, the root public keys the app hardcodes (each app
-  has its own, the libraries ship none),
+  has its own, the libraries ship none; a root key given with its
+  ML-DSA-65 key, `<Ed25519 key>.<ML-DSA-65 key>`, takes only keys with
+  a post-quantum signature, see mogh_supporter),
   `SupporterBadge` renders it: a quiet "Become a supporter" (subtle,
   dimmed) without a valid key, else the name with the heart, or the
   organisation's icon (its branding, below). It goes next to the

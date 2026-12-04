@@ -2,12 +2,19 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   ED25519_SPKI_PREFIX,
+  FINGERPRINT_HINT,
+  FINGERPRINT_OF_NOTHING,
+  FINGERPRINT_OF_NOTHING_HINT,
+  POST_QUANTUM_FINGERPRINT_LENGTH,
+  PUBLIC_KEY_FINGERPRINT_DESCRIPTION,
   X25519_SPKI_PREFIX,
+  isPostQuantumFingerprint,
   isPrivateKey,
   publicKeyError,
   publicKeyExcerpt,
   publicKeyHints,
   publicKeyValue,
+  splitHybridPublicKey,
 } from "../src/signing-key.ts";
 
 // An Ed25519 public key, as Core stores it (base64 SPKI der).
@@ -149,5 +156,168 @@ test("the form refuses a PEM of another key, and what is no key", () => {
   assert.equal(
     publicKeyError("-----BEGIN CERTIFICATE-----\nAAAA\n-----END"),
     "Expected a PEM PUBLIC KEY",
+  );
+});
+
+// The fingerprint of the post-quantum (ML-DSA-65) key of the RFC 8410
+// key, as mogh_pki derives it (crates/pki/README.md), and the public
+// key followed by it, as the client holding the private key prints it.
+const RFC_FINGERPRINT = "LGZTg0UHCkNViPgfYef7dxuKnwTCAN2hye+H65uG+LM=";
+const RFC_HYBRID = `${RFC_PUBLIC}.${RFC_FINGERPRINT}`;
+
+test("a public key with the fingerprint of its post-quantum key splits as the server splits it", () => {
+  assert.equal(RFC_HYBRID.length, 105);
+  assert.deepEqual(splitHybridPublicKey(RFC_HYBRID), {
+    publicKey: RFC_PUBLIC,
+    fingerprint: RFC_FINGERPRINT,
+  });
+  assert.deepEqual(splitHybridPublicKey(` ${RFC_PUBLIC}\n`), {
+    publicKey: RFC_PUBLIC,
+    fingerprint: undefined,
+  });
+  // At the last ".", a PEM's too.
+  assert.deepEqual(
+    splitHybridPublicKey(`${RFC_PUBLIC_PEM}.${RFC_FINGERPRINT}`),
+    {
+      publicKey: RFC_PUBLIC_PEM.trim(),
+      fingerprint: RFC_FINGERPRINT,
+    },
+  );
+  assert.deepEqual(splitHybridPublicKey("a.b.c"), {
+    publicKey: "a.b",
+    fingerprint: "c",
+  });
+});
+
+test("a fingerprint is 32 bytes of canonical base64", () => {
+  assert.equal(POST_QUANTUM_FINGERPRINT_LENGTH, 44);
+  assert.equal(isPostQuantumFingerprint(RFC_FINGERPRINT), true);
+  for (const fingerprint of [
+    "",
+    RFC_FINGERPRINT.slice(0, 43),
+    `${RFC_FINGERPRINT}=`,
+    // 33 bytes, 31 bytes.
+    "LGZTg0UHCkNViPgfYef7dxuKnwTCAN2hye+H65uG+LMA",
+    "LGZTg0UHCkNViPgfYef7dxuKnwTCAN2hye+H65uG+L==",
+    // base64url, which the server doesn't take.
+    "LGZTg0UHCkNViPgfYef7dxuKnwTCAN2hye-H65uG_LM=",
+    // The padding bits of the last character aren't 0.
+    "LGZTg0UHCkNViPgfYef7dxuKnwTCAN2hye+H65uG+LN=",
+    " LGZTg0UHCkNViPgfYef7dxuKnwTCAN2hye+H65uG+LM",
+    RFC_PUBLIC,
+  ]) {
+    assert.equal(isPostQuantumFingerprint(fingerprint), false, fingerprint);
+  }
+});
+
+test("a public key with its fingerprint is sent as base64 spki, the fingerprint after it", () => {
+  assert.equal(publicKeyValue(RFC_HYBRID), RFC_HYBRID);
+  assert.equal(publicKeyValue(`  ${RFC_HYBRID}\n`), RFC_HYBRID);
+  assert.equal(
+    publicKeyValue(`${RFC_PUBLIC_PEM}.${RFC_FINGERPRINT}`),
+    RFC_HYBRID,
+  );
+  assert.equal(
+    publicKeyValue(
+      `${RFC_PUBLIC_PEM.replaceAll("\n", " ")}.${RFC_FINGERPRINT}`,
+    ),
+    RFC_HYBRID,
+  );
+  assert.equal(
+    publicKeyValue(`${RFC_PUBLIC} . ${RFC_FINGERPRINT}`),
+    RFC_HYBRID,
+  );
+});
+
+test("the form takes a public key with its fingerprint, and refuses a malformed one", () => {
+  assert.equal(publicKeyError(RFC_HYBRID), null);
+  assert.equal(publicKeyError(`${RFC_PUBLIC_PEM}.${RFC_FINGERPRINT}`), null);
+  for (const value of [
+    `${RFC_PUBLIC}.`,
+    `${RFC_PUBLIC}.${RFC_FINGERPRINT.slice(1)}`,
+    `${RFC_PUBLIC}.LGZTg0UHCkNViPgfYef7dxuKnwTCAN2hye+H65uG+LN=`,
+    `${RFC_PUBLIC}.${RFC_PUBLIC}`,
+  ]) {
+    const error = publicKeyError(value)!;
+    assert.match(error, /fingerprint of its post-quantum key: 44 characters/);
+    // It says where the fingerprint comes from.
+    assert.match(error, /client holding the private key/);
+  }
+  // An app's own hint.
+  assert.equal(
+    publicKeyError(`${RFC_PUBLIC}.x`, {
+      ...publicKeyHints("komodo.key"),
+      fingerprint: "km prints it",
+    }),
+    "km prints it",
+  );
+  // Hints made before the fingerprint, without one.
+  assert.match(
+    publicKeyError(`${RFC_PUBLIC}.x`, { privateKey: "p", x25519: "x" })!,
+    /client holding the private key/,
+  );
+  // Still refused for what the public key is.
+  assert.match(
+    publicKeyError(`${RFC_PRIVATE}.${RFC_FINGERPRINT}`)!,
+    /^This is a private key/,
+  );
+  assert.match(
+    publicKeyError(`${RFC_PRIVATE_PEM}.${RFC_FINGERPRINT}`)!,
+    /^This is a private key/,
+  );
+  assert.match(
+    publicKeyError(`${X25519_PUBLIC}.${RFC_FINGERPRINT}`)!,
+    /^This is an X25519 key/,
+  );
+  assert.match(
+    publicKeyError(`.${RFC_FINGERPRINT}`)!,
+    /^Not an Ed25519 public key/,
+  );
+  assert.match(
+    publicKeyError(`${RFC_PUBLIC}.x.${RFC_FINGERPRINT}`)!,
+    /^Not an Ed25519 public key/,
+  );
+});
+
+test("the SHA-256 of nothing is refused, saying what printed it", async () => {
+  // What `openssl dgst -sha256 -binary | base64` prints for no input:
+  // the recipe's output where the ML-DSA-65 step failed.
+  const { createHash } = await import("node:crypto");
+  assert.equal(
+    createHash("sha256").update("").digest("base64"),
+    FINGERPRINT_OF_NOTHING,
+  );
+  assert.equal(isPostQuantumFingerprint(FINGERPRINT_OF_NOTHING), false);
+  const value = `${RFC_PUBLIC}.${FINGERPRINT_OF_NOTHING}`;
+  assert.equal(publicKeyError(value), FINGERPRINT_OF_NOTHING_HINT);
+  // Whatever the app's hint for a malformed one.
+  assert.equal(
+    publicKeyError(value, { ...publicKeyHints("x.key"), fingerprint: "f" }),
+    FINGERPRINT_OF_NOTHING_HINT,
+  );
+  assert.match(FINGERPRINT_OF_NOTHING_HINT, /SHA-256 of nothing/);
+  assert.match(
+    FINGERPRINT_OF_NOTHING_HINT,
+    /OpenSSL has ML-DSA-65 from version 3\.5/,
+  );
+  // A private key in its place is still told first.
+  assert.match(
+    publicKeyError(`${RFC_PRIVATE}.${FINGERPRINT_OF_NOTHING}`)!,
+    /^This is a private key/,
+  );
+});
+
+test("the excerpt of a key with its fingerprint is of the public key", () => {
+  assert.equal(publicKeyExcerpt(RFC_HYBRID), "…Gb9ECWmEzf6F…");
+  assert.equal(publicKeyExcerpt(RFC_HYBRID), publicKeyExcerpt(RFC_PUBLIC));
+});
+
+test("the hints say where a fingerprint comes from", () => {
+  const hints = publicKeyHints("komodo.key");
+  assert.equal(hints.fingerprint, FINGERPRINT_HINT);
+  assert.match(FINGERPRINT_HINT, /derived from the private key/);
+  assert.match(
+    PUBLIC_KEY_FINGERPRINT_DESCRIPTION,
+    /client holding the private key/,
   );
 });

@@ -57,6 +57,20 @@ export interface CredentialKey {
   /** Missing or `0`: never updated (a record from before it was
    * kept). */
   updated_at?: Timestamp | null;
+  /** Signing keys: the fingerprint of the post-quantum (ML-DSA-65)
+   * key the key is enrolled with, whose signature its requests need
+   * too. `null` or missing: not enrolled, until its first request
+   * signed with both keys. The table shows it with its
+   * `postQuantumColumn`. */
+  post_quantum?: string | null;
+}
+
+/** Whether a signing key is enrolled with its post-quantum key
+ * ([CredentialKey.post_quantum]). */
+export function postQuantumEnrolled(key: {
+  post_quantum?: string | null;
+}): boolean {
+  return !!key.post_quantum;
 }
 
 /** The update the table makes inline, one field at a time: the
