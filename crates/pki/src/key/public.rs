@@ -21,7 +21,7 @@ use crate::{KeyAlgorithm, PkiKind};
 /// encodings and low order points (see
 /// [SpkiPublicKey::from_raw_bytes]), so a key has one string form.
 /// `From<String>` wraps the string as given, unchecked.
-#[derive(Debug, PartialEq, Clone)]
+#[derive(Debug, PartialEq, Eq, Hash, Clone)]
 pub struct SpkiPublicKey(String);
 
 impl From<String> for SpkiPublicKey {

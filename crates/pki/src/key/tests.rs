@@ -1,7 +1,10 @@
 use data_encoding::BASE64;
 use der::Encode as _;
 
-use super::{EncodedKeyPair, Pkcs8PrivateKey, SpkiPublicKey};
+use super::{
+  EncodedKeyPair, Pkcs8PrivateKey, SpkiPublicKey,
+  private::UnreadKeyAttributes,
+};
 use crate::{PkiKind, WrongKeyAlgorithm};
 
 const KINDS: [PkiKind; 2] = [PkiKind::Signature, PkiKind::Mutual];
@@ -79,7 +82,14 @@ fn generate_private_key_raw_bytes_round_trip() {
     let raw = keys.private.as_raw_bytes(kind).unwrap();
     let restored =
       Pkcs8PrivateKey::from_raw_bytes(kind, &raw).unwrap();
-    assert_eq!(keys.private.as_str(), restored.as_str());
+    assert_eq!(restored.as_raw_bytes(kind).unwrap(), raw);
+    // The raw bytes are the key of the kind alone: the ML-DSA-65
+    // seed a mutual key carries is not in them.
+    assert!(!restored.carries_post_quantum_key());
+    assert_eq!(restored.as_str().len(), 64);
+    if !keys.private.carries_post_quantum_key() {
+      assert_eq!(keys.private.as_str(), restored.as_str());
+    }
   }
 }
 
@@ -102,8 +112,16 @@ fn generate_private_key_pem_round_trip() {
 fn generate_private_key_base64_round_trip() {
   for kind in KINDS {
     let keys = EncodedKeyPair::generate(kind).unwrap();
-    // Stored format is 64 character base64 der
-    assert_eq!(keys.private.as_str().len(), 64);
+    // Stored format is 64 character base64 der, 132 characters with
+    // an ML-DSA-65 seed.
+    assert_eq!(
+      keys.private.as_str().len(),
+      if keys.private.carries_post_quantum_key() {
+        132
+      } else {
+        64
+      }
+    );
     let restored = Pkcs8PrivateKey::from_maybe_raw_bytes(
       kind,
       keys.private.as_str(),
@@ -310,6 +328,53 @@ fn signature_keys_are_rfc8410_ed25519_keys() {
       .unwrap(),
     keys.public
   );
+}
+
+/// The second example key of RFC 8410 (section 10.3): the key of
+/// the test above as pkcs8 v2 (OneAsymmetricKey), with an attribute
+/// (`[0]`, the friendlyName "Curdle Chairs") before its public key
+/// (`[1]`). Since pkcs8 0.11 the parser decodes the attributes field
+/// itself, where 0.10 skipped every field before the public key, so
+/// a key exported with attributes (`openssl pkcs8` keeps those of a
+/// PKCS#12 key) is pinned here: it loads as the same key as its v1
+/// form, in each way a key is given.
+#[test]
+fn signature_keys_with_attributes_load_as_their_v1_form() {
+  let v2 = "MHICAQEwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhCoB8wHQYKKoZIhvcNAQkJFDEPDA1DdXJkbGUgQ2hhaXJzgSEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=";
+  let private = "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC";
+  let public =
+    "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=";
+  let v2_pem = super::encode_pem("PRIVATE KEY", v2);
+
+  for input in [v2, v2_pem.as_str()] {
+    let keys =
+      EncodedKeyPair::from_private_key(PkiKind::Signature, input)
+        .unwrap();
+    assert_eq!(keys.private.as_str(), private);
+    assert_eq!(keys.public.as_str(), public);
+    // The form of a node's own key, written down in its config.
+    assert_eq!(
+      Pkcs8PrivateKey::from_inline_key(PkiKind::Signature, input)
+        .unwrap()
+        .as_str(),
+      private
+    );
+    // The algorithm is still read past the attributes.
+    assert_wrong_algorithm(
+      &Pkcs8PrivateKey::from_maybe_raw_bytes(PkiKind::Mutual, input)
+        .unwrap_err(),
+      PkiKind::Mutual,
+    );
+  }
+
+  let dir = scratch_dir("rfc8410_attributes");
+  let path = dir.join("key.pem");
+  std::fs::write(&path, &v2_pem).unwrap();
+  let on_disk =
+    EncodedKeyPair::from_file(PkiKind::Signature, &path).unwrap();
+  assert_eq!(on_disk.private.as_str(), private);
+  assert_eq!(on_disk.public.as_str(), public);
+  let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1827,6 +1892,7 @@ fn a_binary_key_file_is_refused_naming_the_text_forms() {
 // ---- Empty and well known private keys ----
 
 #[test]
+#[allow(deprecated)]
 fn empty_private_key_is_refused_everywhere() {
   use super::RotatableKeyPair;
   use crate::mutual::MutualNoiseHandshake;
@@ -2035,6 +2101,12 @@ fn pkcs8_v2_private_key_is_normalized_to_v1() {
   for kind in KINDS {
     let keys = EncodedKeyPair::generate(kind).unwrap();
     let raw = keys.private.as_raw_bytes(kind).unwrap();
+    // The key of the kind alone (a generated mutual key may carry an
+    // ML-DSA-65 seed, which the v2 form below doesn't).
+    let keys = EncodedKeyPair {
+      private: Pkcs8PrivateKey::from_raw_bytes(kind, &raw).unwrap(),
+      public: keys.public,
+    };
     let public_raw = SpkiPublicKey::maybe_pem_to_raw_bytes(
       kind,
       keys.public.as_str(),
@@ -3065,4 +3137,1325 @@ fn supplementary_group(gid: u32) -> Option<u32> {
     .split_whitespace()
     .filter_map(|group| group.parse().ok())
     .find(|group| *group != gid)
+}
+
+/// An X25519 key (bytes 1 to 32) which carries the seed of an
+/// ML-DSA-65 key (bytes 101 to 132): 99 bytes of pkcs8 der.
+const HYBRID_PRIVATE: &str = "MGECAQAwBQYDK2VuBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8goDEwLwYJYIZIAWUDBAMSMSIEIGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+f4CBgoOE";
+
+/// The X25519 key of [HYBRID_PRIVATE] alone: what
+/// `openssl pkey -in <file>` prints for it.
+const HYBRID_PRIVATE_CLASSICAL: &str =
+  "MC4CAQAwBQYDK2VuBCIEIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g";
+
+/// The public key of both.
+const HYBRID_PUBLIC: &str =
+  "MCowBQYDK2VuAyEAB6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9/AsrhtHHw=";
+
+fn hybrid_raw() -> [u8; 32] {
+  std::array::from_fn(|i| i as u8 + 1)
+}
+
+/// The ML-DSA-65 seed of [HYBRID_PRIVATE].
+fn hybrid_seed() -> [u8; 32] {
+  std::array::from_fn(|i| i as u8 + 101)
+}
+
+/// The der of `tag` with `body` (of up to 255 bytes).
+fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+  let mut der = vec![tag];
+  if body.len() >= 128 {
+    der.push(0x81);
+  }
+  der.push(u8::try_from(body.len()).unwrap());
+  der.extend_from_slice(body);
+  der
+}
+
+/// The pkcs8 der of the key `raw` of `pki_kind`, written out field
+/// by field: `version` (0: v1, 1: v2), the algorithm, the key, and
+/// whatever `fields` follow it.
+fn pkcs8_der(
+  pki_kind: PkiKind,
+  version: u8,
+  raw: &[u8; 32],
+  fields: &[u8],
+) -> Vec<u8> {
+  let algorithm = match pki_kind {
+    PkiKind::Signature => 0x70,
+    PkiKind::Mutual => 0x6e,
+  };
+  let mut body = vec![
+    0x02, 0x01, version, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65,
+    algorithm, 0x04, 0x22, 0x04, 0x20,
+  ];
+  body.extend_from_slice(raw);
+  body.extend_from_slice(fields);
+  tlv(0x30, &body)
+}
+
+/// A pkcs8 attribute of type `2.16.840.1.101.3.4.3.<number>` (18:
+/// ML-DSA-65) with one value, the octet string `value`.
+fn ml_dsa_attribute(number: u8, value: &[u8]) -> Vec<u8> {
+  let mut attribute = vec![
+    0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03,
+    number,
+  ];
+  attribute.extend(tlv(0x31, &tlv(0x04, value)));
+  tlv(0x30, &attribute)
+}
+
+/// The attributes field (`[0]`) of a pkcs8, holding `attributes`.
+fn attributes_field(attributes: &[&[u8]]) -> Vec<u8> {
+  tlv(0xa0, &attributes.concat())
+}
+
+/// The public key field (`[1]`) of a pkcs8 v2.
+fn public_key_field(raw: &[u8; 32]) -> Vec<u8> {
+  [&[0x81, 0x21, 0x00][..], raw].concat()
+}
+
+/// The pkcs8 fields after an X25519 key which hold attributes in
+/// another way than the one encoding with the ML-DSA-65 seed
+/// ([HYBRID_PRIVATE]), each with what it is. `public` is the public
+/// key of the key they follow, for the pkcs8 v2 ones (`true`).
+fn unread_attributes(
+  public: &[u8; 32],
+) -> Vec<(&'static str, bool, Vec<u8>)> {
+  let seed = hybrid_seed();
+  let ml_dsa_65 = ml_dsa_attribute(18, &seed);
+  let (ml_dsa_44, ml_dsa_87) =
+    (ml_dsa_attribute(17, &seed), ml_dsa_attribute(19, &seed));
+  let public_key = public_key_field(public);
+  let field = attributes_field;
+  vec![
+    ("an attribute of another type", false, field(&[&ml_dsa_87])),
+    (
+      "another attribute before the seed",
+      false,
+      field(&[&ml_dsa_44, &ml_dsa_65]),
+    ),
+    (
+      "another attribute after the seed",
+      false,
+      field(&[&ml_dsa_65, &ml_dsa_87]),
+    ),
+    ("the seed twice", false, field(&[&ml_dsa_65, &ml_dsa_65])),
+    (
+      "a seed of 31 bytes",
+      false,
+      field(&[&ml_dsa_attribute(18, &seed[..31])]),
+    ),
+    (
+      "a seed of 33 bytes",
+      false,
+      field(&[&ml_dsa_attribute(18, &[&seed[..], &[7]].concat())]),
+    ),
+    ("no attribute in the field", false, field(&[])),
+    (
+      "pkcs8 v2: the seed, then the public key",
+      true,
+      [field(&[&ml_dsa_65]), public_key.clone()].concat(),
+    ),
+    (
+      "pkcs8 v2: the public key, then the seed",
+      true,
+      [public_key.clone(), field(&[&ml_dsa_65])].concat(),
+    ),
+    (
+      "pkcs8 v2: no attribute in the field",
+      true,
+      [field(&[]), public_key].concat(),
+    ),
+  ]
+}
+
+/// The ML-DSA-65 seed a mutual key carries is part of the key in
+/// every form it has: read, kept and written with it.
+#[test]
+fn a_mutual_key_keeps_the_post_quantum_seed_it_carries() {
+  let kind = PkiKind::Mutual;
+  let der = BASE64.decode(HYBRID_PRIVATE.as_bytes()).unwrap();
+  assert_eq!(der.len(), 99);
+  assert_eq!(der[16..48], hybrid_raw());
+  assert_eq!(
+    der[67..],
+    std::array::from_fn::<u8, 32, _>(|i| i as u8 + 101)
+  );
+  let pem = super::encode_pem("PRIVATE KEY", HYBRID_PRIVATE);
+  // 132 characters: three lines.
+  assert_eq!(pem.lines().count(), 5);
+
+  for input in [
+    HYBRID_PRIVATE.to_string(),
+    format!("\n  {HYBRID_PRIVATE}\n"),
+    pem.clone(),
+    format!("\n{pem}\n"),
+  ] {
+    let key =
+      Pkcs8PrivateKey::from_maybe_raw_bytes(kind, &input).unwrap();
+    assert_eq!(key.as_str(), HYBRID_PRIVATE);
+    assert!(key.carries_post_quantum_key());
+    assert_eq!(key.as_raw_bytes(kind).unwrap(), hybrid_raw());
+    assert_eq!(
+      Pkcs8PrivateKey::maybe_raw_bytes(kind, &input).unwrap(),
+      hybrid_raw()
+    );
+    assert_eq!(key.as_pem(), pem);
+    assert_eq!(
+      key.compute_public_key(kind).unwrap().as_str(),
+      HYBRID_PUBLIC
+    );
+    assert_eq!(
+      Pkcs8PrivateKey::from_inline_key(kind, &input)
+        .unwrap()
+        .as_str(),
+      HYBRID_PRIVATE
+    );
+    let pair =
+      EncodedKeyPair::from_private_key(kind, &input).unwrap();
+    assert_eq!(pair.private.as_str(), HYBRID_PRIVATE);
+    assert_eq!(pair.public.as_str(), HYBRID_PUBLIC);
+    let pair = EncodedKeyPair::from_inline_key(kind, &input).unwrap();
+    assert_eq!(pair.private.as_str(), HYBRID_PRIVATE);
+    // An X25519 key like any to a signature user: refused.
+    assert_wrong_algorithm(
+      &Pkcs8PrivateKey::from_maybe_raw_bytes(
+        PkiKind::Signature,
+        &input,
+      )
+      .unwrap_err(),
+      PkiKind::Signature,
+    );
+  }
+  assert_eq!(
+    Pkcs8PrivateKey::raw_bytes(kind, HYBRID_PRIVATE.as_bytes())
+      .unwrap(),
+    hybrid_raw()
+  );
+
+  // Through a key file, and the pair loaded from it.
+  let dir = scratch_dir("hybrid_private_key_file");
+  let path = dir.join("test.key");
+  let key = Pkcs8PrivateKey::from(HYBRID_PRIVATE.to_string());
+  key.write_pem_sync(&path).unwrap();
+  assert_eq!(std::fs::read_to_string(&path).unwrap(), pem);
+  assert!(Pkcs8PrivateKey::from_file(kind, &path).unwrap() == key);
+  let pair = EncodedKeyPair::from_file(kind, &path).unwrap();
+  assert_eq!(pair.private.as_str(), HYBRID_PRIVATE);
+  assert_eq!(pair.public.as_str(), HYBRID_PUBLIC);
+  let pair =
+    EncodedKeyPair::load_maybe_generate(kind, &path).unwrap();
+  assert_eq!(pair.private.as_str(), HYBRID_PRIVATE);
+  let pair = super::RotatableKeyPair::from_private_key_spec(
+    kind,
+    &format!("file:{}", path.display()),
+  )
+  .unwrap();
+  assert_eq!(pair.load().private.as_str(), HYBRID_PRIVATE);
+  assert_eq!(std::fs::read_to_string(&path).unwrap(), pem);
+  std::fs::remove_dir_all(dir).unwrap();
+
+  // The X25519 key alone is the key without the seed: the same
+  // public key.
+  let classical =
+    Pkcs8PrivateKey::from_raw_bytes(kind, &hybrid_raw()).unwrap();
+  assert_eq!(classical.as_str(), HYBRID_PRIVATE_CLASSICAL);
+  assert!(!classical.carries_post_quantum_key());
+  assert_eq!(
+    classical.compute_public_key(kind).unwrap().as_str(),
+    HYBRID_PUBLIC
+  );
+  assert!(classical != key);
+
+  // The debug output holds nothing of either part.
+  let debug = format!("{key:?}");
+  assert!(!debug.contains("MGEC"), "{debug}");
+  assert!(!debug.contains("ZWZn"), "{debug}");
+}
+
+/// The seed is read in the one encoding it is written in, on an
+/// X25519 key, and is a seed like any: checked, and with nothing
+/// missing or left over. (Attributes in any other encoding: see
+/// [an_x25519_key_with_other_attributes_is_refused].)
+#[test]
+fn only_the_one_encoding_carries_a_post_quantum_seed() {
+  let kind = PkiKind::Mutual;
+  let der = BASE64.decode(HYBRID_PRIVATE.as_bytes()).unwrap();
+  let b64 = |der: &[u8]| BASE64.encode(der);
+
+  // The attribute on an Ed25519 key: that key derives its ML-DSA-65
+  // key, it carries none.
+  let mut ed25519 = der.clone();
+  assert_eq!(ed25519[11], 0x6e);
+  ed25519[11] = 0x70;
+  let key = Pkcs8PrivateKey::from_maybe_raw_bytes(
+    PkiKind::Signature,
+    &b64(&ed25519),
+  )
+  .unwrap();
+  assert_eq!(
+    key.as_str(),
+    encode_pkcs8_b64(oid(PkiKind::Signature), &hybrid_raw())
+  );
+  assert!(!key.carries_post_quantum_key());
+  assert_wrong_algorithm(
+    &Pkcs8PrivateKey::from_maybe_raw_bytes(kind, &b64(&ed25519))
+      .unwrap_err(),
+    kind,
+  );
+
+  // A seed of all zero is a key everybody has.
+  let mut zero_seed = der.clone();
+  zero_seed[67..].fill(0);
+  let err =
+    Pkcs8PrivateKey::from_maybe_raw_bytes(kind, &b64(&zero_seed))
+      .unwrap_err();
+  assert!(format!("{err:#}").contains("all zero"), "{err:#}");
+  // One bit away is a seed.
+  zero_seed[98] = 1;
+  assert!(
+    Pkcs8PrivateKey::from_maybe_raw_bytes(kind, &b64(&zero_seed))
+      .unwrap()
+      .carries_post_quantum_key()
+  );
+
+  // The X25519 key is checked as without a seed.
+  let mut zero_key = der.clone();
+  zero_key[16..48].fill(0);
+  assert!(
+    Pkcs8PrivateKey::from_maybe_raw_bytes(kind, &b64(&zero_key))
+      .is_err()
+  );
+  assert!(
+    Pkcs8PrivateKey::raw_bytes(kind, b64(&zero_key).as_bytes())
+      .is_err()
+  );
+
+  // Cut short, or with something behind it.
+  for broken in
+    [&der[..98], &der[..67], &[&der[..], &[0][..]].concat()]
+  {
+    assert!(
+      Pkcs8PrivateKey::from_maybe_raw_bytes(kind, &b64(broken))
+        .is_err(),
+      "{} bytes",
+      broken.len()
+    );
+    assert!(
+      !Pkcs8PrivateKey::from(b64(broken)).carries_post_quantum_key()
+    );
+  }
+
+  // A key wrapped unchecked which is nothing of the kind.
+  for unchecked in
+    ["", "not a key", HYBRID_PRIVATE_CLASSICAL, HYBRID_PUBLIC]
+  {
+    assert!(
+      !Pkcs8PrivateKey::from(unchecked.to_string())
+        .carries_post_quantum_key()
+    );
+  }
+  // 132 characters of something else.
+  assert!(
+    !Pkcs8PrivateKey::from(b64(&[7; 99])).carries_post_quantum_key()
+  );
+}
+
+/// An X25519 key keeps its ML-DSA-65 seed in an attribute of its
+/// pkcs8, which is read in the one encoding it is written in. With
+/// attributes in any other, the key is refused in each way a key is
+/// given: loaded as the X25519 key alone, it would pass for a key
+/// without an ML-DSA-65 key, and be given a new one in place of its
+/// own.
+#[test]
+fn an_x25519_key_with_other_attributes_is_refused() {
+  use super::RotatableKeyPair;
+
+  let kind = PkiKind::Mutual;
+  let raw = hybrid_raw();
+  let public =
+    SpkiPublicKey::maybe_pem_to_raw_bytes(kind, HYBRID_PUBLIC)
+      .unwrap();
+  let b64 = |der: &[u8]| BASE64.encode(der);
+
+  // The fields as they are put together here: the one encoding
+  // with a seed, and the key alone.
+  let seed =
+    attributes_field(&[&ml_dsa_attribute(18, &hybrid_seed())]);
+  assert_eq!(b64(&pkcs8_der(kind, 0, &raw, &seed)), HYBRID_PRIVATE);
+  assert_eq!(
+    b64(&pkcs8_der(kind, 0, &raw, &[])),
+    HYBRID_PRIVATE_CLASSICAL
+  );
+
+  #[track_caller]
+  fn assert_unread(err: &anyhow::Error, what: &str) {
+    assert!(err.is::<UnreadKeyAttributes>(), "{what}: {err:#}");
+    // It says what the key is, and how to get the X25519 key
+    // alone, not that this is no private key.
+    let message = format!("{err:#}");
+    assert!(
+      message.contains("carries pkcs8 attributes"),
+      "{what}: {message}"
+    );
+    assert!(
+      message.contains("`openssl pkey -in <file> -out <file>.plain`"),
+      "{what}: {message}"
+    );
+    assert!(!message.contains("must be"), "{what}: {message}");
+  }
+
+  let dir = scratch_dir("unread_attributes");
+  let path = dir.join("test.key");
+  let spec = format!("file:{}", path.display());
+  for (what, v2, fields) in unread_attributes(&public) {
+    let der = pkcs8_der(kind, u8::from(v2), &raw, &fields);
+    let b64 = b64(&der);
+    let pem = super::encode_pem("PRIVATE KEY", &b64);
+    for input in [&b64, &pem] {
+      for err in [
+        Pkcs8PrivateKey::from_maybe_raw_bytes(kind, input)
+          .unwrap_err(),
+        Pkcs8PrivateKey::from_inline_key(kind, input).unwrap_err(),
+        Pkcs8PrivateKey::maybe_raw_bytes(kind, input).unwrap_err(),
+        SpkiPublicKey::from_private_key(kind, input).unwrap_err(),
+        EncodedKeyPair::from_private_key(kind, input).err().unwrap(),
+        EncodedKeyPair::from_inline_key(kind, input).err().unwrap(),
+        RotatableKeyPair::from_private_key_spec(kind, input)
+          .err()
+          .unwrap(),
+      ] {
+        assert_unread(&err, what);
+      }
+    }
+    // Wrapped unchecked: no key to use, and none with a seed.
+    let unchecked = Pkcs8PrivateKey::from(b64.clone());
+    assert_unread(&unchecked.as_raw_bytes(kind).unwrap_err(), what);
+    assert_unread(
+      &unchecked.compute_public_key(kind).unwrap_err(),
+      what,
+    );
+    assert!(!unchecked.carries_post_quantum_key(), "{what}");
+
+    // A key file: the error names it, and nothing touches it.
+    std::fs::write(&path, &pem).unwrap();
+    for err in [
+      Pkcs8PrivateKey::from_file(kind, &path).unwrap_err(),
+      EncodedKeyPair::from_file(kind, &path).err().unwrap(),
+      EncodedKeyPair::load_maybe_generate(kind, &path)
+        .err()
+        .unwrap(),
+      RotatableKeyPair::from_private_key_spec(kind, &spec)
+        .err()
+        .unwrap(),
+    ] {
+      assert_unread(&err, what);
+      assert!(
+        format!("{err:#}").contains(&format!("{path:?}")),
+        "{what}: {err:#}"
+      );
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), pem);
+    assert!(!path.with_extension("pub").exists());
+
+    // The algorithm is told first: to a signature user this is an
+    // X25519 key like any.
+    assert_wrong_algorithm(
+      &Pkcs8PrivateKey::from_maybe_raw_bytes(
+        PkiKind::Signature,
+        &b64,
+      )
+      .unwrap_err(),
+      PkiKind::Signature,
+    );
+
+    // An Ed25519 key carries no seed: it derives its ML-DSA-65
+    // key. Its attributes are dropped, as they always were.
+    let signature =
+      pkcs8_der(PkiKind::Signature, u8::from(v2), &raw, &fields);
+    let key = Pkcs8PrivateKey::from_maybe_raw_bytes(
+      PkiKind::Signature,
+      &BASE64.encode(&signature),
+    )
+    .unwrap();
+    assert_eq!(
+      key.as_str(),
+      encode_pkcs8_b64(oid(PkiKind::Signature), &raw),
+      "{what}"
+    );
+    assert_wrong_algorithm(
+      &Pkcs8PrivateKey::from_maybe_raw_bytes(
+        kind,
+        &BASE64.encode(&signature),
+      )
+      .unwrap_err(),
+      kind,
+    );
+  }
+
+  // Without the attributes field the key is the X25519 key alone,
+  // as before: v1, v2 with its public key (as ring writes an
+  // Ed25519 key), and with a field which is neither.
+  let extension = tlv(0xa2, &tlv(0x04, &[7; 4]));
+  for (what, v2, fields) in [
+    ("v1", false, vec![]),
+    ("v2", true, public_key_field(&public)),
+    ("v1 with another field", false, extension.clone()),
+    (
+      "v2 with another field",
+      true,
+      [public_key_field(&public), extension.clone()].concat(),
+    ),
+  ] {
+    for pki_kind in KINDS {
+      let der = pkcs8_der(pki_kind, u8::from(v2), &raw, &fields);
+      let key =
+        Pkcs8PrivateKey::from_maybe_raw_bytes(pki_kind, &b64(&der))
+          .unwrap();
+      assert_eq!(
+        key.as_str(),
+        encode_pkcs8_b64(oid(pki_kind), &raw),
+        "{what}"
+      );
+      assert!(!key.carries_post_quantum_key(), "{what}");
+      std::fs::write(
+        &path,
+        super::encode_pem("PRIVATE KEY", &b64(&der)),
+      )
+      .unwrap();
+      assert!(
+        Pkcs8PrivateKey::from_file(pki_kind, &path).unwrap() == key,
+        "{what}"
+      );
+    }
+  }
+
+  std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A rotation candidate (`<path>.next`) which holds an X25519 key
+/// with attributes this version doesn't read is a key, which
+/// whoever wrote it may have registered: begin_rotation fails on it
+/// and leaves it as it is, where it replaces a file which holds no
+/// key.
+#[test]
+fn a_candidate_with_unread_attributes_is_left_as_it_is() {
+  use super::RotatableKeyPair;
+
+  let kind = PkiKind::Mutual;
+  let dir = scratch_dir("unread_attributes_candidate");
+  let path = dir.join("test.key");
+  let next = dir.join("test.key.next");
+  let pair = RotatableKeyPair::from_private_key_spec(
+    kind,
+    &format!("file:{}", path.display()),
+  )
+  .unwrap();
+  let live = std::fs::read(&path).unwrap();
+
+  let candidate = EncodedKeyPair::generate(kind).unwrap();
+  let public = SpkiPublicKey::maybe_pem_to_raw_bytes(
+    kind,
+    candidate.public.as_str(),
+  )
+  .unwrap();
+  let raw = candidate.private.as_raw_bytes(kind).unwrap();
+  for (what, v2, fields) in unread_attributes(&public) {
+    let pem = super::encode_pem(
+      "PRIVATE KEY",
+      &BASE64.encode(&pkcs8_der(kind, u8::from(v2), &raw, &fields)),
+    );
+    std::fs::write(&next, &pem).unwrap();
+
+    assert!(!pair.candidate_waiting(), "{what}");
+    assert!(pair.rotation_pending(), "{what}");
+    let err = pair.begin_rotation().err().unwrap();
+    assert!(err.is::<UnreadKeyAttributes>(), "{what}: {err:#}");
+    assert!(
+      format!("{err:#}").contains(&format!("{next:?}")),
+      "{what}: {err:#}"
+    );
+    assert_eq!(std::fs::read_to_string(&next).unwrap(), pem);
+    assert_eq!(std::fs::read(&path).unwrap(), live);
+  }
+
+  // Moved away, the next rotation begins: the failed ones hold
+  // nothing back.
+  std::fs::remove_file(&next).unwrap();
+  let rotation = pair.begin_rotation().unwrap();
+  assert_ne!(rotation.candidate().public, candidate.public);
+  rotation.abort().unwrap();
+
+  std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// What needs the ML-DSA-65 key itself: the `hybrid` feature.
+#[cfg(feature = "hybrid")]
+mod post_quantum {
+  use super::super::RotatableKeyPair;
+  use super::*;
+  use crate::pq::PqSigningKey;
+
+  fn fingerprint_of(seed: &[u8; 32]) -> String {
+    PqSigningKey::from_seed(seed)
+      .unwrap()
+      .public_key()
+      .fingerprint()
+      .into_inner()
+  }
+
+  /// A file backed mutual pair as a version before 4.2 left it: the
+  /// X25519 key alone in the key file, the public key beside it.
+  fn classical_pair(
+    dir: &std::path::Path,
+  ) -> (RotatableKeyPair, std::path::PathBuf, EncodedKeyPair) {
+    let path = dir.join("test.key");
+    let keys = EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
+    let classical = EncodedKeyPair {
+      private: Pkcs8PrivateKey::from_raw_bytes(
+        PkiKind::Mutual,
+        &keys.private.as_raw_bytes(PkiKind::Mutual).unwrap(),
+      )
+      .unwrap(),
+      public: keys.public,
+    };
+    classical.private.write_pem_sync(&path).unwrap();
+    classical
+      .public
+      .write_pem_sync(path.with_extension("pub"))
+      .unwrap();
+    let pair = RotatableKeyPair::from_private_key_spec(
+      PkiKind::Mutual,
+      &format!("file:{}", path.display()),
+    )
+    .unwrap();
+    assert!(pair.load().private == classical.private);
+    (pair, path, classical)
+  }
+
+  #[test]
+  fn the_post_quantum_key_of_a_key() {
+    // The one a mutual key carries.
+    let key = Pkcs8PrivateKey::from(HYBRID_PRIVATE.to_string());
+    let seed: [u8; 32] = std::array::from_fn(|i| i as u8 + 101);
+    let post_quantum =
+      key.post_quantum_key(PkiKind::Mutual).unwrap().unwrap();
+    assert_eq!(
+      post_quantum.public_key().fingerprint().as_str(),
+      fingerprint_of(&seed)
+    );
+    let pair = EncodedKeyPair::from_private_key(
+      PkiKind::Mutual,
+      HYBRID_PRIVATE,
+    )
+    .unwrap();
+    assert_eq!(
+      pair.hybrid_public_key(PkiKind::Mutual).unwrap().to_string(),
+      format!("{HYBRID_PUBLIC}.{}", fingerprint_of(&seed))
+    );
+
+    // None for a mutual key without.
+    let classical =
+      Pkcs8PrivateKey::from(HYBRID_PRIVATE_CLASSICAL.to_string());
+    assert!(
+      classical
+        .post_quantum_key(PkiKind::Mutual)
+        .unwrap()
+        .is_none()
+    );
+    let pair = EncodedKeyPair::from_private_key(
+      PkiKind::Mutual,
+      HYBRID_PRIVATE_CLASSICAL,
+    )
+    .unwrap();
+    assert_eq!(
+      pair.hybrid_public_key(PkiKind::Mutual).unwrap().to_string(),
+      HYBRID_PUBLIC
+    );
+
+    // Derived for a signature key: every one has it, the same each
+    // time, another for another key.
+    let signature =
+      EncodedKeyPair::generate(PkiKind::Signature).unwrap();
+    assert!(!signature.private.carries_post_quantum_key());
+    let first =
+      signature.hybrid_public_key(PkiKind::Signature).unwrap();
+    assert!(first.is_post_quantum());
+    assert_eq!(
+      first,
+      signature.hybrid_public_key(PkiKind::Signature).unwrap()
+    );
+    let seed = crate::pq::seed_of_signature_key(
+      &signature.private.as_raw_bytes(PkiKind::Signature).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+      first.post_quantum.unwrap().as_str(),
+      fingerprint_of(&seed)
+    );
+    assert_ne!(
+      EncodedKeyPair::generate(PkiKind::Signature)
+        .unwrap()
+        .hybrid_public_key(PkiKind::Signature)
+        .unwrap()
+        .post_quantum
+        .unwrap()
+        .as_str(),
+      fingerprint_of(&seed)
+    );
+
+    // A key is only asked as the kind it is.
+    for (key, used_as) in [
+      (&key, PkiKind::Signature),
+      (&classical, PkiKind::Signature),
+      (&signature.private, PkiKind::Mutual),
+    ] {
+      assert_wrong_algorithm(
+        &key.post_quantum_key(used_as).unwrap_err(),
+        used_as,
+      );
+      assert_wrong_algorithm(
+        &key.with_post_quantum_key(used_as).unwrap_err(),
+        used_as,
+      );
+    }
+  }
+
+  #[test]
+  fn a_new_mutual_key_carries_a_new_post_quantum_key() {
+    let first = EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
+    let second = EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
+    for keys in [&first, &second] {
+      assert!(keys.private.carries_post_quantum_key());
+      assert_eq!(keys.private.as_str().len(), 132);
+      assert!(
+        keys
+          .hybrid_public_key(PkiKind::Mutual)
+          .unwrap()
+          .is_post_quantum()
+      );
+      // The public key is the X25519 key's, as ever.
+      assert_eq!(keys.public.as_str().len(), 60);
+      assert_eq!(
+        keys.private.compute_public_key(PkiKind::Mutual).unwrap(),
+        keys.public
+      );
+    }
+    assert_ne!(
+      first
+        .hybrid_public_key(PkiKind::Mutual)
+        .unwrap()
+        .post_quantum,
+      second
+        .hybrid_public_key(PkiKind::Mutual)
+        .unwrap()
+        .post_quantum
+    );
+
+    // Written and loaded with it.
+    let dir = scratch_dir("generate_hybrid");
+    let path = dir.join("test.key");
+    let written =
+      EncodedKeyPair::generate_write_sync(PkiKind::Mutual, &path)
+        .unwrap();
+    assert!(written.private.carries_post_quantum_key());
+    let loaded =
+      EncodedKeyPair::load_maybe_generate(PkiKind::Mutual, &path)
+        .unwrap();
+    assert!(loaded.private == written.private);
+    // The public key file is what it always was.
+    assert_eq!(
+      std::fs::read_to_string(path.with_extension("pub")).unwrap(),
+      written.public.as_pem()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+  }
+
+  #[test]
+  fn a_post_quantum_key_is_added_once() {
+    let classical =
+      Pkcs8PrivateKey::from(HYBRID_PRIVATE_CLASSICAL.to_string());
+    let first =
+      classical.with_post_quantum_key(PkiKind::Mutual).unwrap();
+    let second =
+      classical.with_post_quantum_key(PkiKind::Mutual).unwrap();
+    for key in [&first, &second] {
+      assert!(key.carries_post_quantum_key());
+      // The X25519 key is the same.
+      assert_eq!(
+        key.as_raw_bytes(PkiKind::Mutual).unwrap(),
+        hybrid_raw()
+      );
+      assert_eq!(
+        key.compute_public_key(PkiKind::Mutual).unwrap().as_str(),
+        HYBRID_PUBLIC
+      );
+      // A key which has one keeps it.
+      assert!(
+        &key.with_post_quantum_key(PkiKind::Mutual).unwrap() == key
+      );
+    }
+    // A new one each time.
+    assert!(first != second);
+
+    // A signature key stays what it is.
+    let signature =
+      EncodedKeyPair::generate(PkiKind::Signature).unwrap();
+    assert!(
+      signature
+        .private
+        .with_post_quantum_key(PkiKind::Signature)
+        .unwrap()
+        == signature.private
+    );
+  }
+
+  #[test]
+  fn add_post_quantum_key_upgrades_the_key_file_in_place() {
+    let dir = scratch_dir("add_post_quantum_key");
+    let (pair, path, classical) = classical_pair(&dir);
+    let public_file =
+      std::fs::read_to_string(path.with_extension("pub")).unwrap();
+
+    assert!(pair.add_post_quantum_key().unwrap());
+
+    // Memory and the file hold the same key: the X25519 key as
+    // before, with an ML-DSA-65 key.
+    let loaded = pair.load().clone();
+    assert!(loaded.private.carries_post_quantum_key());
+    assert_eq!(loaded.public, classical.public);
+    assert_eq!(
+      loaded.private.as_raw_bytes(PkiKind::Mutual).unwrap(),
+      classical.private.as_raw_bytes(PkiKind::Mutual).unwrap()
+    );
+    let on_disk =
+      EncodedKeyPair::from_file(PkiKind::Mutual, &path).unwrap();
+    assert!(on_disk.private == loaded.private);
+    assert_eq!(on_disk.public, classical.public);
+    // The public key file is untouched.
+    assert_eq!(
+      std::fs::read_to_string(path.with_extension("pub")).unwrap(),
+      public_file
+    );
+    // Nothing is left beside the two files.
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+      .unwrap()
+      .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+      .collect();
+    files.sort();
+    assert_eq!(files, ["test.key", "test.pub"]);
+    // No rotation happened: nothing retired, nothing pending.
+    assert!(pair.retired().unwrap().is_none());
+    assert!(!pair.rotation_pending());
+
+    // Once: the key stays the one it got.
+    assert!(!pair.add_post_quantum_key().unwrap());
+    assert!(pair.load().private == loaded.private);
+    assert!(
+      Pkcs8PrivateKey::from_file(PkiKind::Mutual, &path).unwrap()
+        == loaded.private
+    );
+
+    // The next start loads the same hybrid key.
+    let restarted = RotatableKeyPair::from_private_key_spec(
+      PkiKind::Mutual,
+      &format!("file:{}", path.display()),
+    )
+    .unwrap();
+    assert!(restarted.load().private == loaded.private);
+    assert!(!restarted.add_post_quantum_key().unwrap());
+    assert_eq!(
+      restarted.load().hybrid_public_key(PkiKind::Mutual).unwrap(),
+      loaded.hybrid_public_key(PkiKind::Mutual).unwrap()
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+  }
+
+  /// A unix key file keeps its mode and stays the same file where
+  /// it can't be replaced.
+  #[cfg(unix)]
+  #[test]
+  fn add_post_quantum_key_keeps_the_key_file_as_it_is_shared() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = scratch_dir("add_post_quantum_key_mode");
+    let (pair, path, _) = classical_pair(&dir);
+    std::fs::set_permissions(
+      &path,
+      std::fs::Permissions::from_mode(0o640),
+    )
+    .unwrap();
+    assert!(pair.add_post_quantum_key().unwrap());
+    assert_eq!(
+      std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+      0o640
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+  }
+
+  #[test]
+  fn add_post_quantum_key_leaves_other_keys_alone() {
+    let dir = scratch_dir("add_post_quantum_key_others");
+
+    // A key given inline has no file to write: it stays as it is.
+    let inline = RotatableKeyPair::from_private_key_spec(
+      PkiKind::Mutual,
+      HYBRID_PRIVATE_CLASSICAL,
+    )
+    .unwrap();
+    assert!(!inline.add_post_quantum_key().unwrap());
+    assert_eq!(
+      inline.load().private.as_str(),
+      HYBRID_PRIVATE_CLASSICAL
+    );
+    // An inline key with one keeps it.
+    let inline = RotatableKeyPair::from_private_key_spec(
+      PkiKind::Mutual,
+      HYBRID_PRIVATE,
+    )
+    .unwrap();
+    assert!(!inline.add_post_quantum_key().unwrap());
+    assert_eq!(inline.load().private.as_str(), HYBRID_PRIVATE);
+
+    // A new key file has one from the start.
+    let path = dir.join("new.key");
+    let new = RotatableKeyPair::from_private_key_spec(
+      PkiKind::Mutual,
+      &format!("file:{}", path.display()),
+    )
+    .unwrap();
+    assert!(new.generated());
+    assert!(new.load().private.carries_post_quantum_key());
+    let before = std::fs::read(&path).unwrap();
+    assert!(!new.add_post_quantum_key().unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    // A signature key derives its own.
+    let path = dir.join("signature.key");
+    let signature = RotatableKeyPair::from_private_key_spec(
+      PkiKind::Signature,
+      &format!("file:{}", path.display()),
+    )
+    .unwrap();
+    let before = std::fs::read(&path).unwrap();
+    assert!(!signature.add_post_quantum_key().unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(!signature.load().private.carries_post_quantum_key());
+
+    std::fs::remove_dir_all(dir).unwrap();
+  }
+
+  /// The file decides: it is what the next start loads.
+  #[test]
+  fn add_post_quantum_key_follows_the_key_file() {
+    // Another key in the file than the one in use (replaced by
+    // hand, say): left alone, and so is memory.
+    let dir = scratch_dir("add_post_quantum_key_changed");
+    let (pair, path, classical) = classical_pair(&dir);
+    let other = EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
+    other.private.write_pem_sync(&path).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let err = pair.add_post_quantum_key().unwrap_err();
+    assert!(
+      format!("{err:#}")
+        .contains("holds another key than the one in use"),
+      "{err:#}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(pair.load().private == classical.private);
+
+    // The same X25519 key, given an ML-DSA-65 key meanwhile (by
+    // another process which shares the file): that one is taken,
+    // not replaced by a second.
+    let upgraded = classical
+      .private
+      .with_post_quantum_key(PkiKind::Mutual)
+      .unwrap();
+    upgraded.write_pem_sync(&path).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    assert!(!pair.add_post_quantum_key().unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(pair.load().private == upgraded);
+    assert_eq!(pair.load().public, classical.public);
+
+    // No key in the file, or no file.
+    let (pair, path, classical) = classical_pair(&dir);
+    std::fs::write(&path, NO_KEY).unwrap();
+    let err = pair.add_post_quantum_key().unwrap_err();
+    assert!(
+      format!("{err:#}")
+        .contains("Failed to read the private key at"),
+      "{err:#}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), NO_KEY);
+    assert!(pair.load().private == classical.private);
+    std::fs::remove_file(&path).unwrap();
+    assert!(pair.add_post_quantum_key().is_err());
+    assert!(!path.exists());
+    assert!(pair.load().private == classical.private);
+
+    std::fs::remove_dir_all(dir).unwrap();
+  }
+
+  /// A key file which can't be written (a read only mount): the
+  /// error says so, and the pair keeps the key it has.
+  #[cfg(unix)]
+  #[test]
+  fn add_post_quantum_key_fails_where_the_key_file_is_read_only() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let dir = scratch_dir("add_post_quantum_key_read_only");
+    if std::fs::metadata(&dir).unwrap().uid() == 0 {
+      // Root writes anyway.
+      std::fs::remove_dir_all(dir).unwrap();
+      return;
+    }
+    let (pair, path, classical) = classical_pair(&dir);
+    let before = std::fs::read(&path).unwrap();
+    std::fs::set_permissions(
+      &path,
+      std::fs::Permissions::from_mode(0o400),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+      &dir,
+      std::fs::Permissions::from_mode(0o500),
+    )
+    .unwrap();
+
+    let err = pair.add_post_quantum_key().unwrap_err();
+
+    std::fs::set_permissions(
+      &dir,
+      std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let err = format!("{err:#}");
+    assert!(
+      err.contains(
+        "Failed to add a post-quantum key to the private key at"
+      ),
+      "{err}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(pair.load().private == classical.private);
+    assert!(!pair.load().private.carries_post_quantum_key());
+    // Still usable: the next try, with a file which can be written,
+    // works.
+    std::fs::set_permissions(
+      &path,
+      std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    assert!(pair.add_post_quantum_key().unwrap());
+    assert!(pair.load().private.carries_post_quantum_key());
+
+    std::fs::remove_dir_all(dir).unwrap();
+  }
+
+  /// Not while a rotation is in flight, and a rotation gives a key
+  /// which has one already.
+  #[test]
+  fn rotations_and_the_post_quantum_key() {
+    let dir = scratch_dir("add_post_quantum_key_rotation");
+    let (pair, path, classical) = classical_pair(&dir);
+
+    let rotation = pair.begin_rotation().unwrap();
+    assert!(rotation.candidate().private.carries_post_quantum_key());
+    let err = pair.add_post_quantum_key().unwrap_err();
+    assert!(!format!("{err:#}").is_empty());
+    assert!(pair.load().private == classical.private);
+    assert!(
+      Pkcs8PrivateKey::from_file(PkiKind::Mutual, &path).unwrap()
+        == classical.private
+    );
+    rotation.abort().unwrap();
+
+    // After it, the key in use gets one.
+    assert!(pair.add_post_quantum_key().unwrap());
+    let upgraded = pair.load().clone();
+    assert_eq!(upgraded.public, classical.public);
+
+    // A committed rotation: the new key is hybrid, the retired one
+    // is the upgraded one.
+    let rotation = pair.begin_rotation().unwrap();
+    let candidate = rotation.candidate().clone();
+    rotation.commit().unwrap();
+    assert!(pair.load().private == candidate.private);
+    assert!(pair.load().private.carries_post_quantum_key());
+    assert!(
+      pair.retired().unwrap().unwrap().private == upgraded.private
+    );
+    assert!(!pair.add_post_quantum_key().unwrap());
+    pair.finish_rotation().unwrap();
+
+    std::fs::remove_dir_all(dir).unwrap();
+  }
+
+  /// A key file whose ML-DSA-65 seed is in another layout than the
+  /// one which is read is no key without an ML-DSA-65 key: nothing
+  /// loads it, and it is never given a new seed in place of its
+  /// own.
+  #[test]
+  fn a_seed_which_is_not_read_is_never_replaced() {
+    let dir = scratch_dir("add_post_quantum_key_unread");
+
+    // pkcs8 v2: the seed, then the public key.
+    let v2 = |keys: &EncodedKeyPair, seed: &[u8; 32]| {
+      let raw = keys.private.as_raw_bytes(PkiKind::Mutual).unwrap();
+      let public = SpkiPublicKey::maybe_pem_to_raw_bytes(
+        PkiKind::Mutual,
+        keys.public.as_str(),
+      )
+      .unwrap();
+      let fields = [
+        attributes_field(&[&ml_dsa_attribute(18, seed)]),
+        public_key_field(&public),
+      ]
+      .concat();
+      crate::key::encode_pem(
+        "PRIVATE KEY",
+        &BASE64.encode(&pkcs8_der(PkiKind::Mutual, 1, &raw, &fields)),
+      )
+    };
+
+    // At the start: no pair, so nothing to add a key to.
+    let path = dir.join("v2.key");
+    let keys = EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
+    let pem = v2(&keys, &hybrid_seed());
+    std::fs::write(&path, &pem).unwrap();
+    let err = RotatableKeyPair::from_private_key_spec(
+      PkiKind::Mutual,
+      &format!("file:{}", path.display()),
+    )
+    .err()
+    .unwrap();
+    assert!(err.is::<UnreadKeyAttributes>(), "{err:#}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), pem);
+
+    // A key file which got its seed that way while the pair runs
+    // on the X25519 key alone: left as it is, and so is the pair.
+    let (pair, path, classical) = classical_pair(&dir);
+    let pem = v2(&classical, &hybrid_seed());
+    std::fs::write(&path, &pem).unwrap();
+    let err = pair.add_post_quantum_key().unwrap_err();
+    assert!(err.is::<UnreadKeyAttributes>(), "{err:#}");
+    assert!(
+      format!("{err:#}").contains(&format!("{path:?}")),
+      "{err:#}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), pem);
+    assert!(pair.load().private == classical.private);
+
+    std::fs::remove_dir_all(dir).unwrap();
+  }
+
+  /// Processes which share a key file from before 4.2 and add its
+  /// ML-DSA-65 key at the same moment (here two pairs on the file,
+  /// each with its own rotation guard and its own handle on the
+  /// file, as two processes have) end up on one key, the one the
+  /// file holds: one of them writes it, the other takes it over.
+  /// Both where the key file is replaced, and where it is written
+  /// in place.
+  #[cfg(unix)]
+  #[test]
+  fn add_post_quantum_key_at_once_gives_one_key() {
+    use std::{
+      os::unix::fs::{MetadataExt as _, PermissionsExt as _},
+      sync::{Arc, Barrier},
+    };
+
+    const ROUNDS: usize = 200;
+
+    for in_place in [false, true] {
+      let dir = scratch_dir("add_post_quantum_key_at_once");
+      let path = dir.join("test.key");
+      let spec = format!("file:{}", path.display());
+      for round in 0..ROUNDS {
+        let keys = EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
+        let raw = keys.private.as_raw_bytes(PkiKind::Mutual).unwrap();
+        Pkcs8PrivateKey::from_raw_bytes(PkiKind::Mutual, &raw)
+          .unwrap()
+          .write_pem_sync(&path)
+          .unwrap();
+        if in_place && round == 0 {
+          // A hard linked key file in a directory only its owner
+          // can write to is written in place, as a single file
+          // mount is.
+          std::fs::set_permissions(
+            &dir,
+            std::fs::Permissions::from_mode(0o700),
+          )
+          .unwrap();
+          std::fs::hard_link(&path, dir.join("linked.key")).unwrap();
+        }
+        let inode = std::fs::metadata(&path).unwrap().ino();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let processes = [(); 2].map(|()| {
+          let pair = RotatableKeyPair::from_private_key_spec(
+            PkiKind::Mutual,
+            &spec,
+          )
+          .unwrap();
+          assert!(!pair.load().private.carries_post_quantum_key());
+          let barrier = barrier.clone();
+          std::thread::spawn(move || {
+            barrier.wait();
+            let added = pair.add_post_quantum_key().unwrap();
+            (added, pair.load().private.clone())
+          })
+        });
+        let processes =
+          processes.map(|process| process.join().unwrap());
+
+        let on_disk =
+          Pkcs8PrivateKey::from_file(PkiKind::Mutual, &path).unwrap();
+        assert!(on_disk.carries_post_quantum_key());
+        assert_eq!(
+          on_disk.as_raw_bytes(PkiKind::Mutual).unwrap(),
+          raw
+        );
+        for (_, private) in &processes {
+          assert!(
+            *private == on_disk,
+            "round {round} (in place: {in_place}): a process runs on another key than the file holds"
+          );
+        }
+        // One wrote the key, the other found it.
+        assert_eq!(
+          processes.iter().filter(|(added, _)| *added).count(),
+          1,
+          "round {round} (in place: {in_place})"
+        );
+        assert_eq!(
+          std::fs::metadata(&path).unwrap().ino() == inode,
+          in_place,
+          "round {round}"
+        );
+      }
+      std::fs::remove_dir_all(dir).unwrap();
+    }
+  }
+
+  /// The lock on the key file is waited for. Whoever held it may
+  /// have replaced the key file meanwhile, which leaves the lock on
+  /// the file from before: the key at the path is taken over, and
+  /// no second one is written.
+  #[cfg(unix)]
+  #[test]
+  fn add_post_quantum_key_waits_for_the_lock_on_the_key_file() {
+    use std::{
+      os::unix::fs::MetadataExt as _,
+      sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+      },
+    };
+
+    let dir = scratch_dir("add_post_quantum_key_lock");
+    let (pair, path, classical) = classical_pair(&dir);
+    let pair = Arc::new(pair);
+    let inode = std::fs::metadata(&path).unwrap().ino();
+
+    // Another process, in the middle of the same step.
+    let locked = std::fs::File::open(&path).unwrap();
+    locked.lock().unwrap();
+    let returned = Arc::new(AtomicBool::new(false));
+    let adding = std::thread::spawn({
+      let (pair, returned) = (pair.clone(), returned.clone());
+      move || {
+        let added = pair.add_post_quantum_key();
+        returned.store(true, Ordering::SeqCst);
+        added
+      }
+    });
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(!returned.load(Ordering::SeqCst));
+    assert!(pair.load().private == classical.private);
+
+    // It writes the key it made, which replaces the file, and lets
+    // go of the lock.
+    let upgraded = classical
+      .private
+      .with_post_quantum_key(PkiKind::Mutual)
+      .unwrap();
+    upgraded.write_pem_sync(&path).unwrap();
+    assert_ne!(std::fs::metadata(&path).unwrap().ino(), inode);
+    let written = std::fs::read(&path).unwrap();
+    drop(locked);
+
+    assert!(!adding.join().unwrap().unwrap());
+    assert!(pair.load().private == upgraded);
+    assert_eq!(std::fs::read(&path).unwrap(), written);
+
+    std::fs::remove_dir_all(dir).unwrap();
+  }
+
+  /// A rotation file which holds the live X25519 key without the
+  /// ML-DSA-65 key it was given since holds the live key: the keys
+  /// compare, not their text.
+  #[test]
+  fn rotation_files_without_the_post_quantum_key_hold_the_live_key() {
+    let dir = scratch_dir("add_post_quantum_key_rotation_files");
+    let (pair, path, classical) = classical_pair(&dir);
+    let next = dir.join("test.key.next");
+    let old = dir.join("test.key.old");
+    let old_holds_the_key = || {
+      Pkcs8PrivateKey::from_file(PkiKind::Mutual, &old)
+        .is_ok_and(|old| old == classical.private)
+    };
+
+    // `.next` holding the live key (a commit which switched to it
+    // and did not get to remove the file): nothing to resume, also
+    // once the live key has its ML-DSA-65 key.
+    classical.private.write_pem_sync(&next).unwrap();
+    assert!(!pair.rotation_pending());
+    assert!(!pair.candidate_waiting());
+    assert!(pair.add_post_quantum_key().unwrap());
+    let upgraded = pair.load().clone();
+    assert!(upgraded.private != classical.private);
+    assert_eq!(upgraded.public, classical.public);
+    assert!(!pair.rotation_pending());
+    assert!(!pair.candidate_waiting());
+    // The next rotation starts over.
+    let rotation = pair.begin_rotation().unwrap();
+    assert_ne!(rotation.candidate().public, classical.public);
+    rotation.abort().unwrap();
+    assert!(!next.exists());
+
+    // `.old` holding the key in use (a commit which did not
+    // switch) is no retired key. Finishing removes it while the
+    // live file holds the key too.
+    classical.private.write_pem_sync(&old).unwrap();
+    assert!(pair.retired().unwrap().is_none());
+    assert!(pair.rotation_pending());
+    pair.finish_rotation().unwrap();
+    assert!(!old.exists());
+    assert!(!pair.rotation_pending());
+
+    // And keeps it while the live file doesn't (a write which
+    // failed midway): it is the only copy of the X25519 key on
+    // disk then.
+    classical.private.write_pem_sync(&old).unwrap();
+    std::fs::write(&path, "-----BEGIN PRIVATE KEY-----\nMGEC")
+      .unwrap();
+    pair.finish_rotation().unwrap();
+    assert!(old_holds_the_key());
+    assert!(pair.retired().unwrap().is_none());
+    assert!(pair.rotation_pending());
+    // Nor does beginning a rotation remove it.
+    drop(pair.begin_rotation().unwrap());
+    assert!(old_holds_the_key());
+    pair.begin_rotation().unwrap().abort().unwrap();
+    // Until the live file holds the key in use again.
+    upgraded.private.write_pem_sync(&path).unwrap();
+    pair.finish_rotation().unwrap();
+    assert!(!old.exists());
+    assert!(!pair.rotation_pending());
+
+    std::fs::remove_dir_all(dir).unwrap();
+  }
 }

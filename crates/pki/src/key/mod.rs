@@ -72,7 +72,7 @@ fn check_algorithm(
 
 /// Wraps a base64 body in pem framing,
 /// with lines wrapped at 64 characters per RFC 7468.
-fn encode_pem(label: &str, base64_body: &str) -> String {
+pub(crate) fn encode_pem(label: &str, base64_body: &str) -> String {
   let begin = format!("-----BEGIN {label}-----\n");
   let end = format!("-----END {label}-----\n");
   // Sized up front: growing would leave copies of a private key
@@ -121,6 +121,10 @@ pub struct EncodedKeyPair {
 impl EncodedKeyPair {
   /// A new key pair of the algorithm `pki_kind` uses
   /// ([PkiKind::key_algorithm]).
+  ///
+  /// With the `hybrid` feature a new X25519 key carries a new
+  /// ML-DSA-65 key (see `pq`): a hybrid key from the start. An
+  /// Ed25519 key derives its own.
   pub fn generate(pki_kind: PkiKind) -> anyhow::Result<Self> {
     match pki_kind.key_algorithm() {
       KeyAlgorithm::X25519 => {
@@ -132,6 +136,8 @@ impl EncodedKeyPair {
           Pkcs8PrivateKey::from_raw_bytes(pki_kind, &keypair.private);
         keypair.private.zeroize();
         let private = private?;
+        #[cfg(feature = "hybrid")]
+        let private = private.with_post_quantum_key(pki_kind)?;
         let public =
           SpkiPublicKey::from_raw_bytes(pki_kind, &keypair.public)?;
         Ok(Self { private, public })
@@ -340,6 +346,27 @@ impl EncodedKeyPair {
   pub fn public(&self) -> &str {
     self.public.as_str()
   }
+
+  /// The public key of the pair with the fingerprint of the
+  /// ML-DSA-65 key which goes with it (see `pq`): the key to give
+  /// whoever pins this one, used as a key of `pki_kind`. Without a
+  /// fingerprint for an X25519 key which carries no ML-DSA-65 key.
+  ///
+  /// It makes the ML-DSA-65 key from its seed each time: keep the
+  /// result where it is needed often.
+  #[cfg(feature = "hybrid")]
+  pub fn hybrid_public_key(
+    &self,
+    pki_kind: PkiKind,
+  ) -> anyhow::Result<crate::pq::HybridPublicKey> {
+    Ok(crate::pq::HybridPublicKey {
+      public_key: self.public.clone(),
+      post_quantum: self
+        .private
+        .post_quantum_key(pki_kind)?
+        .map(|key| key.public_key().fingerprint()),
+    })
+  }
 }
 
 /// Whether the file at `path` reads as empty or whitespace only,
@@ -383,7 +410,9 @@ enum Candidate {
   /// starts a new one.
   Live,
   /// No key of the pair's kind: never usable, so nothing can have
-  /// been registered under it. begin_rotation starts over.
+  /// been registered under it. begin_rotation starts over. (A key
+  /// with attributes this version doesn't read is a key: no
+  /// candidate at all, begin_rotation fails on it.)
   Unreadable(anyhow::Error),
   /// The candidate of an interrupted rotation, which begin_rotation
   /// resumes: the caller may have registered it already.
@@ -410,8 +439,8 @@ const OLD_SUFFIX: &str = ".old";
 /// replaced.
 ///
 /// A rotation file which doesn't load for another reason (it holds
-/// no key) is left to the rotation, see
-/// [RotatableKeyPair::begin_rotation].
+/// no key, or a key with attributes this version doesn't read) is
+/// left to the rotation, see [RotatableKeyPair::begin_rotation].
 fn check_rotation_files(
   pki_kind: PkiKind,
   path: &Path,
@@ -746,6 +775,106 @@ impl RotatableKeyPair {
     Ok(public_key)
   }
 
+  /// Gives the X25519 key of a file backed [PkiKind::Mutual] pair an
+  /// ML-DSA-65 key when it carries none (a key from before 4.2, see
+  /// `pq`): the key file is written again with both, and the pair in
+  /// memory follows. Returns whether it did. `Ok(false)` without a
+  /// write for a key which carries one, for a key given inline
+  /// (replace it by a new key to get one), and for a
+  /// [PkiKind::Signature] pair, whose ML-DSA-65 key is derived.
+  ///
+  /// The X25519 key and its public key stay the same, so whatever
+  /// pins the key still accepts it. The ML-DSA-65 key is new: the
+  /// other side pins it the next time this one proves both. An
+  /// older version doesn't know the ML-DSA-65 key: mogh_pki 4.1
+  /// reads the key file as the X25519 key alone, without a word of
+  /// what it left out, and mogh_pki 1 (Komodo v2.3) refuses it
+  /// (`Private key must be 32 characters or less, or pkcs8
+  /// encoded`). `openssl pkey -in <file> -out <file>` gives back the
+  /// X25519 key alone.
+  ///
+  /// Processes which share the key file end up on one ML-DSA-65
+  /// key, also when they start together: the file is read, and
+  /// written, under an exclusive lock on it, and whoever comes
+  /// second takes the key the first one wrote (`Ok(false)`). The
+  /// lock is `flock`, on unix. Where there is none (another
+  /// platform, a filesystem which doesn't lock, eg. some network
+  /// mounts) this goes on without it: of two processes which get
+  /// here at the same moment, each can then write a key, and one of
+  /// them runs on an ML-DSA-65 key which the file no longer holds.
+  /// Its next start loads the key of the file, which whoever pinned
+  /// the other one meanwhile refuses.
+  ///
+  /// The key file is written as [Pkcs8PrivateKey::write_pem_sync]
+  /// writes it. Where it is replaced by a new file, it holds the key
+  /// as before or the new one, whatever happens. A key file which
+  /// can't be replaced (a single file mount) is written in place:
+  /// the new key, which is longer, in one write over the one before,
+  /// then synced. A process which is killed there leaves one of the
+  /// two as well, a power loss during the write may leave neither,
+  /// and there is no other copy of the key on disk as in a rotation.
+  ///
+  /// Errors while a rotation is in flight, and when the key file
+  /// can't be written (a read only mount) or holds another key than
+  /// the one in use: the pair keeps its key then.
+  #[cfg(feature = "hybrid")]
+  pub fn add_post_quantum_key(&self) -> anyhow::Result<bool> {
+    let pki_kind = self.pki_kind;
+    let Some(path) = self.path.as_deref() else {
+      return Ok(false);
+    };
+    if pki_kind.key_algorithm() != KeyAlgorithm::X25519 {
+      return Ok(false);
+    }
+    let _rotating = RotationGuard::acquire(&self.rotating)?;
+    let current = self.keys.load_full();
+    if current.private.carries_post_quantum_key() {
+      return Ok(false);
+    }
+    // Held until memory has the key the file holds: one process at
+    // a time, of those which share the key file.
+    let _lock = lock_key_file(path);
+    // The file decides: it is what the next start loads. Read by
+    // its path, after the lock: whoever held the lock before may
+    // have replaced the file with one which holds a post-quantum
+    // key, and the lock taken here is on the file from before.
+    let on_disk = EncodedKeyPair::from_file(pki_kind, path)
+      .with_context(|| {
+        format!("Failed to read the private key at {path:?}")
+      })?;
+    if on_disk.public != current.public {
+      return Err(anyhow!(
+        "The private key file at {path:?} holds another key than the one in use: it is left as it is"
+      ));
+    }
+    if on_disk.private.carries_post_quantum_key() {
+      // Given one since it was loaded.
+      self.keys.store(Arc::new(on_disk));
+      return Ok(false);
+    }
+    let private = current.private.with_post_quantum_key(pki_kind)?;
+    if let Err(e) = private.write_pem_sync(path) {
+      // An error doesn't mean the file is unchanged: memory follows
+      // whatever key the file now holds.
+      let written = Pkcs8PrivateKey::from_file(pki_kind, path)
+        .is_ok_and(|on_disk| on_disk == private);
+      if !written {
+        return Err(e.context(format!(
+          "Failed to add a post-quantum key to the private key at {path:?}"
+        )));
+      }
+      tracing::warn!(
+        "Added a post-quantum key to the private key at {path:?}, though writing it reported an error | {e:#}"
+      );
+    }
+    self.keys.store(Arc::new(EncodedKeyPair {
+      private,
+      public: current.public.clone(),
+    }));
+    sync_parent_dir(path);
+    Ok(true)
+  }
+
   pub fn load(&self) -> arc_swap::Guard<Arc<EncodedKeyPair>> {
     self.keys.load()
   }
@@ -780,7 +909,11 @@ impl RotatableKeyPair {
   /// kept, as it may be the only copy of the key in use, and
   /// written again by the next commit). A `<path>.next` holding the
   /// live key (a commit interrupted after its switch) is not a
-  /// candidate, and is replaced by a new one.
+  /// candidate, and is replaced by a new one, as is one which holds
+  /// no key of the pair's kind. One which holds an X25519 key with
+  /// attributes this version doesn't read (see [Pkcs8PrivateKey])
+  /// is an error, and left as it is: it is a key, which whoever
+  /// wrote it may have registered.
   pub fn begin_rotation(&self) -> anyhow::Result<KeyRotation<'_>> {
     let pki_kind = self.pki_kind;
     let Some(path) = self.path.as_deref() else {
@@ -854,6 +987,13 @@ impl RotatableKeyPair {
         Candidate::Live
       }
       Ok(candidate) => Candidate::Waiting(candidate),
+      // A key, with attributes this version doesn't read: whoever
+      // wrote it may have registered it, so it is not replaced.
+      Err(e) if e.is::<private::UnreadKeyAttributes>() => {
+        return Err(e.context(format!(
+          "Failed to load the rotation candidate at {next_path:?}"
+        )));
+      }
       Err(e) => Candidate::Unreadable(e),
     })
   }
@@ -942,12 +1082,19 @@ impl RotatableKeyPair {
   /// [Self::finish_rotation] removes it. Not for a
   /// `<path>.next` holding the live key (a commit interrupted after
   /// its switch): there is nothing to resume.
+  ///
+  /// A file holds the live key when its key has the live public
+  /// key, as everywhere in a rotation: an X25519 key is the same
+  /// key with and without the ML-DSA-65 key it carries.
   pub fn rotation_pending(&self) -> bool {
     self.path.as_deref().is_some_and(|path| {
       let next = sibling(path, NEXT_SUFFIX);
       (next.exists()
-        && !Pkcs8PrivateKey::from_file(self.pki_kind, &next)
-          .is_ok_and(|next| next == self.keys.load().private))
+        && !file_holds_key(
+          self.pki_kind,
+          &next,
+          &self.keys.load().public,
+        ))
         || sibling(path, OLD_SUFFIX).exists()
     })
   }
@@ -962,8 +1109,9 @@ impl RotatableKeyPair {
   /// live key (left by a commit which switched to it) or no key of
   /// the pair's kind (unreadable, never usable, so never registered)
   /// is none: begin_rotation replaces it with a new candidate. False
-  /// for a pair which is not file backed, and when the file can't be
-  /// told to exist (begin_rotation fails then).
+  /// for a pair which is not file backed, and where begin_rotation
+  /// fails on the file: when it can't be told to exist, or holds an
+  /// X25519 key with attributes this version doesn't read.
   ///
   /// Asked before begin_rotation, it tells what begin_rotation does
   /// with the file, as only a rotation of this pair changes it (one
@@ -997,10 +1145,11 @@ impl RotatableKeyPair {
     };
     let _rotating = RotationGuard::acquire(&self.rotating)?;
     let old_path = sibling(path, OLD_SUFFIX);
-    // The private keys compare, as in [Self::rotation_pending].
+    // By the public key, as in [Self::rotation_pending]: the key
+    // in use may carry an ML-DSA-65 key which a file written before
+    // it got one doesn't.
     let holds_key_in_use = |file: &Path| {
-      Pkcs8PrivateKey::from_file(self.pki_kind, file)
-        .is_ok_and(|key| key == self.keys.load().private)
+      file_holds_key(self.pki_kind, file, &self.keys.load().public)
     };
     if holds_key_in_use(&old_path) && !holds_key_in_use(path) {
       tracing::warn!(
@@ -1010,6 +1159,74 @@ impl RotatableKeyPair {
     }
     remove_file_if_exists(&old_path)
   }
+}
+
+/// An exclusive lock on the key file at `path`, held until the
+/// returned file is dropped, for
+/// [RotatableKeyPair::add_post_quantum_key]: of the processes which
+/// share a key file, one at a time reads it and writes it.
+///
+/// `flock`, which is advisory: it holds back another `flock` of
+/// the file, never a read or a write. `None` (with a debug log)
+/// where it can't be taken: for a file which can't be opened, and
+/// on a filesystem which doesn't lock.
+///
+/// The lock is on the file which was at the path when this opened
+/// it. A write which replaces the key file leaves that file behind,
+/// together with whoever waits for its lock, so the key is read by
+/// the path again once the lock is held.
+#[cfg(all(feature = "hybrid", unix))]
+fn lock_key_file(path: &Path) -> Option<std::fs::File> {
+  use std::{
+    fs::{File, OpenOptions, TryLockError},
+    io::ErrorKind,
+  };
+
+  // For writing where that is allowed: some filesystems (NFS) give
+  // an exclusive lock only to a file open for writing.
+  let file = OpenOptions::new()
+    .read(true)
+    .write(true)
+    .open(path)
+    .or_else(|_| File::open(path))
+    .inspect_err(|e| {
+      tracing::debug!(
+        "Not locking the private key at {path:?}: it can't be opened | {e:#}"
+      )
+    })
+    .ok()?;
+  let locked = match file.try_lock() {
+    Ok(()) => Ok(()),
+    Err(TryLockError::WouldBlock) => {
+      tracing::info!(
+        "Waiting for another process which is writing the private key at {path:?}"
+      );
+      // A signal which interrupts the wait is no reason to go on
+      // without the lock.
+      loop {
+        match file.lock() {
+          Err(e) if e.kind() == ErrorKind::Interrupted => {}
+          locked => break locked,
+        }
+      }
+    }
+    Err(TryLockError::Error(e)) => Err(e),
+  };
+  locked
+    .inspect_err(|e| {
+      tracing::debug!(
+        "Going on without a lock on the private key at {path:?} | {e:#}"
+      )
+    })
+    .ok()
+    .map(|()| file)
+}
+
+/// No lock where `flock` is not: the lock of Windows would also
+/// hold back the read of the key file by its path, which follows.
+#[cfg(all(feature = "hybrid", not(unix)))]
+fn lock_key_file(_path: &Path) -> Option<std::fs::File> {
+  None
 }
 
 /// Marks a rotation of a [RotatableKeyPair] in flight, until

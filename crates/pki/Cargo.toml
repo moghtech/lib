@@ -1,18 +1,33 @@
 [package]
 name = "mogh_pki"
 description = "Public key identification utilities using Ed25519 signatures and Noise handshakes"
-version = "4.1.1"
+version = "4.2.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
 cli = ["dep:clap", "dep:strum", "dep:serde", "dep:serde_json", "dep:colored"]
+# Post-quantum keys beside the classical ones, with aws-lc-rs (a C
+# library, the one rustls uses by default):
+# - `pq`: the ML-DSA-65 key which goes with every key, and the public
+#   key form which names both.
+# - `signature::hybrid`: Ed25519 + ML-DSA-65 signatures.
+# - `mutual::HybridNoiseHandshake` and the session it ends in: the
+#   mutual handshake with an ML-KEM-768 exchange mixed into its keys,
+#   each side proving its ML-DSA-65 key, and every message after it
+#   encrypted with the keys of the handshake.
+# With it, a new X25519 key carries an ML-DSA-65 key.
+hybrid = ["dep:aws-lc-rs"]
 
 [dependencies]
 # MOGH
 mogh_secret_file = { workspace = true, features = ["write", "tokio"] }
 # EXTERNAL
+aws-lc-rs = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 colored = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }

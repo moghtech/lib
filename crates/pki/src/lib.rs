@@ -23,6 +23,10 @@ pub enum PkiKind {
   ///
   /// Uses Ed25519 keys and signatures.
   /// <https://www.rfc-editor.org/rfc/rfc8032>
+  ///
+  /// With the `hybrid` feature, `signature::hybrid` signs with the
+  /// ML-DSA-65 key of the Ed25519 key too (see `pq`): a signature
+  /// which a quantum computer doesn't forge.
   Signature,
   /// Multistep handshake where each side
   /// gains zero trust knowledge of the other's
@@ -30,11 +34,21 @@ pub enum PkiKind {
   ///
   /// Uses Noise XX handshake over X25519 keys.
   /// <https://noiseprotocol.org/noise.html#handshake-patterns>
+  ///
+  /// With the `hybrid` feature, `mutual::HybridNoiseHandshake` also
+  /// mixes an ML-KEM-768 exchange into the keys of the handshake, has
+  /// each side prove the ML-DSA-65 key its X25519 key carries (see
+  /// `pq`), and ends in a session encrypted with the keys of the
+  /// handshake (`mutual::NoiseSession`). The handshake without it
+  /// (`mutual::MutualNoiseHandshake`) only authenticates: nothing
+  /// sent after it is bound to it.
   Mutual,
 }
 
 impl PkiKind {
-  /// The noise parameters of [PkiKind::Mutual].
+  /// The noise parameters of [PkiKind::Mutual], as the handshake
+  /// before 4.2 runs them (`mutual::MutualNoiseHandshake`). The
+  /// hybrid handshake has its own, over the same keys.
   pub(crate) const MUTUAL: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 
   /// The algorithm of this kind's keys. A key of one kind is not a

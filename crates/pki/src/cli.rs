@@ -9,7 +9,8 @@ use colored::Colorize as _;
 #[derive(Debug, Clone, clap::Subcommand)]
 pub enum KeyCommand {
   /// Generate a new private / public key pair, printed (not written
-  /// to a file).
+  /// to a file). The public key comes with the fingerprint of the
+  /// post-quantum key the private key has, where it has one.
   /// (aliases: `gen`, `g`)
   #[clap(alias = "gen", alias = "g")]
   Generate {
@@ -18,7 +19,8 @@ pub enum KeyCommand {
     format: KeyOutputFormat,
   },
 
-  /// Compute the public key for a given private key.
+  /// Compute the public key for a given private key, with the
+  /// fingerprint of its post-quantum key where it has one.
   /// (aliases: `comp`, `c`)
   #[clap(alias = "comp", alias = "c")]
   Compute {
@@ -66,21 +68,21 @@ pub async fn handle(
     KeyCommand::Generate { format } => {
       let keys = crate::EncodedKeyPair::generate(pki_kind)
         .context("Failed to generate key pair")?;
+      let public_key = public_key_to_pin(pki_kind, &keys)?;
       match format {
         KeyOutputFormat::Standard => {
           println!(
             "\nPrivate Key: {}",
             keys.private.as_str().red().bold()
           );
-          println!("Public  Key: {}", keys.public.as_str().bold());
+          println!("Public  Key: {}", public_key.bold());
         }
         KeyOutputFormat::Json => {
-          print_json(keys.private.as_str(), keys.public.as_str())?
+          print_json(keys.private.as_str(), &public_key)?
         }
-        KeyOutputFormat::JsonPretty => print_json_pretty(
-          keys.private.as_str(),
-          keys.public.as_str(),
-        )?,
+        KeyOutputFormat::JsonPretty => {
+          print_json_pretty(keys.private.as_str(), &public_key)?
+        }
       }
 
       Ok(())
@@ -104,8 +106,7 @@ pub async fn handle(
       } else {
         compute_public_key(pki_kind, private_key)
       }
-      .context("Failed to compute public key")?
-      .into_inner();
+      .context("Failed to compute public key")?;
       // The private key is not echoed back.
       match format {
         KeyOutputFormat::Standard => {
@@ -152,17 +153,40 @@ fn check_private_key_argument(argument: &str) -> anyhow::Result<()> {
   )
 }
 
-/// The public key of a private key given as `file:/path` (the path
-/// read like a `file:` private key spec, see
+/// The public key of a pair as it is given to whoever pins it. With
+/// the `hybrid` feature: followed by `.` and the fingerprint of the
+/// ML-DSA-65 key which goes with the private key (see
+/// `pq::HybridPublicKey`), where it has one. An X25519 key from
+/// before 4.2 has none, and gets the public key alone.
+fn public_key_to_pin(
+  pki_kind: crate::PkiKind,
+  keys: &crate::EncodedKeyPair,
+) -> anyhow::Result<String> {
+  #[cfg(feature = "hybrid")]
+  let public_key = keys
+    .hybrid_public_key(pki_kind)
+    .context("Failed to make the post-quantum key")?
+    .to_string();
+  #[cfg(not(feature = "hybrid"))]
+  let public_key = {
+    let _ = pki_kind;
+    keys.public.as_str().to_string()
+  };
+  Ok(public_key)
+}
+
+/// The public key ([public_key_to_pin]) of a private key given as
+/// `file:/path` (the path read like a `file:` private key spec, see
 /// [crate::key_spec_path]), or as the key itself (read from stdin:
 /// as the argument it is refused, see [check_private_key_argument]).
 fn compute_public_key(
   pki_kind: crate::PkiKind,
   private_key: &str,
-) -> anyhow::Result<crate::SpkiPublicKey> {
+) -> anyhow::Result<String> {
   if let Some(path) = crate::key_spec_path(private_key)? {
-    return Ok(
-      crate::EncodedKeyPair::from_file(pki_kind, path)?.public,
+    return public_key_to_pin(
+      pki_kind,
+      &crate::EncodedKeyPair::from_file(pki_kind, path)?,
     );
   }
   let trimmed = private_key.trim();
@@ -189,7 +213,10 @@ fn compute_public_key(
       );
     }
   }
-  crate::SpkiPublicKey::from_private_key(pki_kind, private_key)
+  public_key_to_pin(
+    pki_kind,
+    &crate::EncodedKeyPair::from_private_key(pki_kind, private_key)?,
+  )
 }
 
 /// A line read from stdin, without its line ending (as `echo` adds).
@@ -246,17 +273,20 @@ mod tests {
     let keys =
       EncodedKeyPair::generate_write_sync(PkiKind::Mutual, &path)
         .unwrap();
+    let public =
+      super::public_key_to_pin(PkiKind::Mutual, &keys).unwrap();
+    assert!(public.starts_with(keys.public.as_str()));
     let spec = format!("file:{}", path.display());
     assert_eq!(
       super::compute_public_key(PkiKind::Mutual, &spec).unwrap(),
-      keys.public
+      public
     );
     // Whitespace around the path is no part of it, as for a
     // `file:` private key spec.
     let spec = format!(" file: {} \r\n", path.display());
     assert_eq!(
       super::compute_public_key(PkiKind::Mutual, &spec).unwrap(),
-      keys.public
+      public
     );
     let err = super::compute_public_key(PkiKind::Mutual, "file: ")
       .unwrap_err();
@@ -267,7 +297,7 @@ mod tests {
         keys.private.as_str()
       )
       .unwrap(),
-      keys.public
+      public
     );
     // A missing file is an error, not a key.
     let missing = format!("file:{}", dir.join("missing").display());
@@ -392,6 +422,50 @@ mod tests {
     for taken in ["-", "file:/config/keys/core.key", " file: k "] {
       check_private_key_argument(taken).unwrap();
     }
+  }
+
+  /// The public key which is printed names the post-quantum key of
+  /// the private key, where it has one.
+  #[test]
+  fn the_public_key_comes_with_the_post_quantum_fingerprint() {
+    use super::{compute_public_key, public_key_to_pin};
+
+    for kind in [PkiKind::Signature, PkiKind::Mutual] {
+      let keys = EncodedKeyPair::generate(kind).unwrap();
+      let public = public_key_to_pin(kind, &keys).unwrap();
+      assert_eq!(
+        compute_public_key(kind, keys.private.as_str()).unwrap(),
+        public
+      );
+      #[cfg(feature = "hybrid")]
+      {
+        // `<public key>.<fingerprint>`
+        let (classical, fingerprint) =
+          public.split_once('.').unwrap();
+        assert_eq!(classical, keys.public.as_str());
+        assert_eq!(fingerprint.len(), 44);
+        assert_eq!(
+          crate::pq::HybridPublicKey::parse(kind, &public).unwrap(),
+          keys.hybrid_public_key(kind).unwrap()
+        );
+      }
+      #[cfg(not(feature = "hybrid"))]
+      assert_eq!(public, keys.public.as_str());
+    }
+
+    // An X25519 key which carries no ML-DSA-65 key: the public key
+    // alone, also with the feature.
+    let keys = EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
+    let classical = crate::Pkcs8PrivateKey::from_raw_bytes(
+      PkiKind::Mutual,
+      &keys.private.as_raw_bytes(PkiKind::Mutual).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+      compute_public_key(PkiKind::Mutual, classical.as_str())
+        .unwrap(),
+      keys.public.as_str()
+    );
   }
 
   #[test]

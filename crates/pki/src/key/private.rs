@@ -49,11 +49,84 @@ enum RawKeys {
   Exactly32,
 }
 
+/// The pkcs8 der of an X25519 key which carries the seed of an
+/// ML-DSA-65 key, up to the X25519 key bytes. The layout, 99 bytes:
+///
+/// ```text
+/// PrivateKeyInfo ::= SEQUENCE {
+///   version              INTEGER 0,
+///   privateKeyAlgorithm  { id-X25519 },
+///   privateKey           OCTET STRING { OCTET STRING (32) },
+///   attributes       [0] { SEQUENCE {
+///     type    id-ml-dsa-65,
+///     values  SET { OCTET STRING (32) } } } }
+/// ```
+///
+/// The seed is an attribute of the X25519 key, which pkcs8 has room
+/// for: `openssl pkey` reads the file as the X25519 key it is.
+const HYBRID_HEAD: [u8; 16] = [
+  0x30, 0x61, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65,
+  0x6e, 0x04, 0x22, 0x04, 0x20,
+];
+
+/// What follows the X25519 key bytes in the der of [HYBRID_HEAD], up
+/// to the seed: the attribute of type `2.16.840.1.101.3.4.3.18`
+/// (ML-DSA-65).
+const HYBRID_ATTRIBUTE: [u8; 19] = [
+  0xa0, 0x31, 0x30, 0x2f, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65,
+  0x03, 0x04, 0x03, 0x12, 0x31, 0x22, 0x04, 0x20,
+];
+
+/// The length of the der of [HYBRID_HEAD].
+const HYBRID_LEN: usize =
+  HYBRID_HEAD.len() + 32 + HYBRID_ATTRIBUTE.len() + 32;
+
+/// The error for an X25519 key whose pkcs8 carries attributes in
+/// any other encoding than the one of [HYBRID_HEAD].
+///
+/// The attributes are where such a key keeps its ML-DSA-65 key.
+/// Loaded without them, the key would pass for one which has none,
+/// and be given a new one in place of its own
+/// (`RotatableKeyPair::add_post_quantum_key`): so it is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnreadKeyAttributes;
+
+impl std::fmt::Display for UnreadKeyAttributes {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(
+      "The X25519 private key carries pkcs8 attributes which this version doesn't read: its post-quantum key may be one of them, so it is not loaded without them. `openssl pkey -in <file> -out <file>.plain` gives the X25519 key alone",
+    )
+  }
+}
+
+impl std::error::Error for UnreadKeyAttributes {}
+
+/// A private key as parsed from any of its forms.
+pub(crate) struct ParsedKey {
+  /// The X25519 key, or the Ed25519 seed.
+  pub(crate) raw: Zeroizing<[u8; 32]>,
+  /// The seed of the ML-DSA-65 key an X25519 key carries, see
+  /// [Pkcs8PrivateKey].
+  pub(crate) post_quantum_seed: Option<Zeroizing<[u8; 32]>>,
+}
+
 /// A private key, stored as base64 pkcs8 (v1) der: an Ed25519 key
 /// for [PkiKind::Signature], an X25519 key for [PkiKind::Mutual].
 /// The encoding names the algorithm, and whatever reads the key
 /// bytes takes the [PkiKind] they are used as: a key of the other
 /// algorithm is refused ([crate::WrongKeyAlgorithm]).
+///
+/// An X25519 key can carry the seed of an ML-DSA-65 key, the
+/// post-quantum key of a hybrid key (see `pq`, with the `hybrid`
+/// feature): an attribute in the same pkcs8, 132 characters instead
+/// of 64. Every form of the key keeps it (pem, base64 der), and a
+/// pkcs8 reader which knows nothing of it finds the X25519 key
+/// (`openssl pkey`). The seed is read in the one encoding it is
+/// written in: an X25519 key whose pkcs8 carries any other
+/// attributes is refused, never loaded as the X25519 key alone,
+/// which would pass for a key without an ML-DSA-65 key. An Ed25519
+/// key carries none: its ML-DSA-65 key is derived from it, and the
+/// attributes of its pkcs8 are dropped.
 ///
 /// Secret material: the string is wiped from memory on drop, and
 /// the [Debug] output is redacted. There is no
@@ -127,8 +200,12 @@ impl Pkcs8PrivateKey {
   }
 
   /// Writes the key as pem to `path` (see `mogh_secret_file::write`:
-  /// an atomic replace, a new file is `0600`). A `path` ending in
-  /// `.pub` is refused: that names a public key file.
+  /// an atomic replace, a new file is `0600`). A file which can't be
+  /// replaced, like a docker / kubernetes single file mount, is
+  /// written in place, which is not atomic: the whole key with one
+  /// write over what the file holds, cut to its length after, then
+  /// synced. A `path` ending in `.pub` is refused: that names a
+  /// public key file.
   pub fn write_pem_sync(
     &self,
     path: impl AsRef<Path>,
@@ -239,11 +316,12 @@ impl Pkcs8PrivateKey {
     pki_kind: PkiKind,
     maybe_pkcs8_private_key: &str,
   ) -> anyhow::Result<Self> {
-    let raw = Zeroizing::new(Self::maybe_raw_bytes(
+    let key = Self::parse(
       pki_kind,
       maybe_pkcs8_private_key,
-    )?);
-    Self::from_raw_bytes(pki_kind, &*raw)
+      RawKeys::UpTo32,
+    )?;
+    Self::encode(pki_kind, &key)
   }
 
   /// Parses a private key given inline, as a value a person writes
@@ -271,12 +349,8 @@ impl Pkcs8PrivateKey {
     pki_kind: PkiKind,
     private_key: &str,
   ) -> anyhow::Result<Self> {
-    let raw = Zeroizing::new(Self::parse_raw_bytes(
-      pki_kind,
-      private_key,
-      RawKeys::Exactly32,
-    )?);
-    Self::from_raw_bytes(pki_kind, &*raw)
+    let key = Self::parse(pki_kind, private_key, RawKeys::Exactly32)?;
+    Self::encode(pki_kind, &key)
   }
 
   /// Encodes raw private key bytes (32 or fewer, zero padded to 32)
@@ -300,6 +374,36 @@ impl Pkcs8PrivateKey {
     let mut raw = Zeroizing::new([0u8; 32]);
     raw[..private_key.len()].copy_from_slice(private_key);
     check_raw_private_key(pki_kind, &raw)?;
+    Self::encode(
+      pki_kind,
+      &ParsedKey {
+        raw,
+        post_quantum_seed: None,
+      },
+    )
+  }
+
+  /// Encodes a checked key in the stored form. The ML-DSA-65 seed
+  /// is kept with an X25519 key only (see [Pkcs8PrivateKey]).
+  fn encode(
+    pki_kind: PkiKind,
+    key: &ParsedKey,
+  ) -> anyhow::Result<Self> {
+    let raw = &key.raw;
+    if let (KeyAlgorithm::X25519, Some(seed)) =
+      (pki_kind.key_algorithm(), &key.post_quantum_seed)
+    {
+      let mut der = Zeroizing::new([0u8; HYBRID_LEN]);
+      let (head, rest) = der.split_at_mut(HYBRID_HEAD.len());
+      head.copy_from_slice(&HYBRID_HEAD);
+      let (x25519, rest) = rest.split_at_mut(32);
+      x25519.copy_from_slice(&raw[..]);
+      let (attribute, ml_dsa) =
+        rest.split_at_mut(HYBRID_ATTRIBUTE.len());
+      attribute.copy_from_slice(&HYBRID_ATTRIBUTE);
+      ml_dsa.copy_from_slice(&seed[..]);
+      return Ok(Self(BASE64.encode(&der[..])));
+    }
 
     let octet = OctetStringRef::new(&raw[..])
       .map_err(anyhow::Error::msg)
@@ -343,12 +447,29 @@ impl Pkcs8PrivateKey {
     pki_kind: PkiKind,
     pkcs8_private_key: &[u8],
   ) -> anyhow::Result<[u8; 32]> {
+    Ok(*Self::parse_base64(pki_kind, pkcs8_private_key)?.raw)
+  }
+
+  /// The key in base64 pkcs8 der.
+  fn parse_base64(
+    pki_kind: PkiKind,
+    pkcs8_private_key: &[u8],
+  ) -> anyhow::Result<ParsedKey> {
     let decoded = Zeroizing::new(
       BASE64
         .decode(pkcs8_private_key)
         .context("Private key is not valid base64 encoding")?,
     );
-    Self::raw_bytes_after_decode(pki_kind, &decoded)
+    Self::parse_der(pki_kind, &decoded)
+  }
+
+  /// This key, parsed.
+  #[cfg(feature = "hybrid")]
+  pub(crate) fn parsed(
+    &self,
+    pki_kind: PkiKind,
+  ) -> anyhow::Result<ParsedKey> {
+    Self::parse_base64(pki_kind, self.0.as_bytes())
   }
 
   /// The raw private key (the X25519 key for [PkiKind::Mutual], the
@@ -381,19 +502,32 @@ impl Pkcs8PrivateKey {
     pki_kind: PkiKind,
     maybe_pkcs8_private_key: &str,
   ) -> anyhow::Result<[u8; 32]> {
-    Self::parse_raw_bytes(
-      pki_kind,
-      maybe_pkcs8_private_key,
-      RawKeys::UpTo32,
+    Ok(
+      *Self::parse(
+        pki_kind,
+        maybe_pkcs8_private_key,
+        RawKeys::UpTo32,
+      )?
+      .raw,
     )
   }
 
+  /// The key in any form [Self::maybe_raw_bytes] takes, with the
+  /// ML-DSA-65 seed it may carry.
+  #[cfg(feature = "hybrid")]
+  pub(crate) fn parse_any(
+    pki_kind: PkiKind,
+    maybe_pkcs8_private_key: &str,
+  ) -> anyhow::Result<ParsedKey> {
+    Self::parse(pki_kind, maybe_pkcs8_private_key, RawKeys::UpTo32)
+  }
+
   /// [Self::maybe_raw_bytes], taking the raw keys `raw_keys` says.
-  fn parse_raw_bytes(
+  fn parse(
     pki_kind: PkiKind,
     maybe_pkcs8_private_key: &str,
     raw_keys: RawKeys,
-  ) -> anyhow::Result<[u8; 32]> {
+  ) -> anyhow::Result<ParsedKey> {
     let trimmed = maybe_pkcs8_private_key.trim();
     if trimmed.is_empty() {
       return Err(anyhow!("Private key is empty"));
@@ -405,10 +539,7 @@ impl Pkcs8PrivateKey {
           .map_err(anyhow::Error::msg)
           .context("Failed to get der from pem")?;
       let private_key_der = Zeroizing::new(private_key_der);
-      return Self::raw_bytes_after_decode(
-        pki_kind,
-        &private_key_der,
-      );
+      return Self::parse_der(pki_kind, &private_key_der);
     }
     if raw_keys == RawKeys::Exactly32
       && super::looks_like_a_path(maybe_pkcs8_private_key)
@@ -428,16 +559,22 @@ impl Pkcs8PrivateKey {
       RawKeys::Exactly32 => len == 32,
     };
     if raw {
-      let mut res = [0u8; 32];
+      let mut res = Zeroizing::new([0u8; 32]);
       res[..len].copy_from_slice(maybe_pkcs8_private_key.as_bytes());
       check_raw_private_key(pki_kind, &res)?;
-      return Ok(res);
+      return Ok(ParsedKey {
+        raw: res,
+        post_quantum_seed: None,
+      });
     }
     // base64 der
-    Self::raw_bytes(pki_kind, trimmed.as_bytes()).map_err(|e| {
-      // A key of the other algorithm is a private key: its own
-      // error says more than the hint for unparseable input.
-      if e.is::<crate::WrongKeyAlgorithm>() {
+    Self::parse_base64(pki_kind, trimmed.as_bytes()).map_err(|e| {
+      // A key of the other algorithm, or one with attributes which
+      // are not read, is a private key: its own error says more
+      // than the hint for unparseable input.
+      if e.is::<crate::WrongKeyAlgorithm>()
+        || e.is::<UnreadKeyAttributes>()
+      {
         e
       } else {
         match raw_keys {
@@ -450,18 +587,58 @@ impl Pkcs8PrivateKey {
     })
   }
 
-  fn raw_bytes_after_decode(
+  /// The key in pkcs8 der. An X25519 key which carries an ML-DSA-65
+  /// seed is read in the one encoding [Self::encode] writes. Any
+  /// other attributes on an X25519 key are [UnreadKeyAttributes]:
+  /// the seed may be among them (in another layout, or as another
+  /// version writes it), and the key is never taken for one without.
+  /// A pkcs8 without attributes is the key alone (v1, or v2 with the
+  /// public key, which is dropped). An Ed25519 key carries no seed,
+  /// its attributes are dropped.
+  fn parse_der(
     pki_kind: PkiKind,
     decoded: &[u8],
-  ) -> anyhow::Result<[u8; 32]> {
+  ) -> anyhow::Result<ParsedKey> {
+    let x25519 = pki_kind.key_algorithm() == KeyAlgorithm::X25519;
+    if x25519
+      && decoded.len() == HYBRID_LEN
+      && decoded.starts_with(&HYBRID_HEAD)
+      && decoded[HYBRID_HEAD.len() + 32..]
+        .starts_with(&HYBRID_ATTRIBUTE)
+    {
+      let mut raw = Zeroizing::new([0u8; 32]);
+      raw.copy_from_slice(
+        &decoded[HYBRID_HEAD.len()..HYBRID_HEAD.len() + 32],
+      );
+      check_raw_private_key(pki_kind, &raw)?;
+      let mut seed = Zeroizing::new([0u8; 32]);
+      seed.copy_from_slice(&decoded[HYBRID_LEN - 32..]);
+      if seed.iter().all(|byte| *byte == 0) {
+        return Err(anyhow!(
+          "The post-quantum seed of the private key is all zero, a publicly known key"
+        ));
+      }
+      return Ok(ParsedKey {
+        raw,
+        post_quantum_seed: Some(seed),
+      });
+    }
     let pki = pkcs8::PrivateKeyInfoRef::from_der(decoded)
       .map_err(anyhow::Error::msg)
       .context("Failed to parse pki from der")?;
     super::check_algorithm(pki_kind, &pki.algorithm.oid, "Private")?;
-    let octet = <&OctetStringRef>::from_der(pki.private_key.as_bytes())
-      .map_err(anyhow::Error::msg)
-      .context("Failed to get octet string ref from private key")?
-      .as_bytes();
+    if x25519
+      && carries_attributes(decoded)
+        .map_err(anyhow::Error::msg)
+        .context("Failed to read the fields of the pki")?
+    {
+      return Err(anyhow::Error::new(UnreadKeyAttributes));
+    }
+    let octet =
+      <&OctetStringRef>::from_der(pki.private_key.as_bytes())
+        .map_err(anyhow::Error::msg)
+        .context("Failed to get octet string ref from private key")?
+        .as_bytes();
 
     if octet.len() != 32 {
       return Err(anyhow!(
@@ -470,10 +647,72 @@ impl Pkcs8PrivateKey {
       ));
     }
 
-    let mut res = [0u8; 32];
+    let mut res = Zeroizing::new([0u8; 32]);
     res.copy_from_slice(octet);
     check_raw_private_key(pki_kind, &res)?;
-    Ok(res)
+    Ok(ParsedKey {
+      raw: res,
+      post_quantum_seed: None,
+    })
+  }
+
+  /// Whether this X25519 key carries the seed of an ML-DSA-65 key.
+  /// Always false for an Ed25519 key, whose ML-DSA-65 key is derived
+  /// from it.
+  pub fn carries_post_quantum_key(&self) -> bool {
+    // The one encoding with the seed, by its length and what is
+    // around the two keys.
+    self.0.len() == HYBRID_LEN.div_ceil(3) * 4
+      && BASE64.decode(self.0.as_bytes()).is_ok_and(|der| {
+        let der = Zeroizing::new(der);
+        der.len() == HYBRID_LEN
+          && der.starts_with(&HYBRID_HEAD)
+          && der[HYBRID_HEAD.len() + 32..]
+            .starts_with(&HYBRID_ATTRIBUTE)
+      })
+  }
+
+  /// The ML-DSA-65 key which goes with this key, used as a key of
+  /// `pki_kind` (see `pq`): derived from an Ed25519 key, so every
+  /// one has it; the one an X25519 key carries, `None` for one
+  /// without.
+  #[cfg(feature = "hybrid")]
+  pub fn post_quantum_key(
+    &self,
+    pki_kind: PkiKind,
+  ) -> anyhow::Result<Option<crate::pq::PqSigningKey>> {
+    let key = self.parsed(pki_kind)?;
+    let seed = match pki_kind.key_algorithm() {
+      KeyAlgorithm::Ed25519 => {
+        Some(crate::pq::seed_of_signature_key(&key.raw)?)
+      }
+      KeyAlgorithm::X25519 => key.post_quantum_seed,
+    };
+    seed
+      .map(|seed| crate::pq::PqSigningKey::from_seed(&seed))
+      .transpose()
+  }
+
+  /// This key with an ML-DSA-65 key: an X25519 key which carries
+  /// none gets a new one, made from the OS random source. Any other
+  /// key is returned as it is (an Ed25519 key derives its own).
+  ///
+  /// The X25519 key stays the same, and so does its public key. The
+  /// ML-DSA-65 key is new: whoever pins this key learns of it the
+  /// next time its holder proves both.
+  #[cfg(feature = "hybrid")]
+  pub fn with_post_quantum_key(
+    &self,
+    pki_kind: PkiKind,
+  ) -> anyhow::Result<Self> {
+    let mut key = self.parsed(pki_kind)?;
+    if pki_kind.key_algorithm() != KeyAlgorithm::X25519
+      || key.post_quantum_seed.is_some()
+    {
+      return Ok(self.clone());
+    }
+    key.post_quantum_seed = Some(crate::pq::random_seed()?);
+    Self::encode(pki_kind, &key)
   }
 
   /// The public key of this private key, used as a key of
@@ -484,6 +723,30 @@ impl Pkcs8PrivateKey {
   ) -> anyhow::Result<super::public::SpkiPublicKey> {
     super::public::SpkiPublicKey::from_private_key(pki_kind, &self.0)
   }
+}
+
+/// Whether a pkcs8 `PrivateKeyInfo` which
+/// [pkcs8::PrivateKeyInfoRef] decodes has the attributes field
+/// (`[0]`), with or without attributes in it. That decoder skips
+/// the field, and every field it doesn't know, wherever it stands
+/// after the private key: so each of them is looked at here.
+fn carries_attributes(decoded: &[u8]) -> der::Result<bool> {
+  use der::Reader as _;
+
+  der::SliceReader::new(decoded)?.sequence(|reader| {
+    // version, privateKeyAlgorithm, privateKey
+    for _ in 0..3 {
+      reader.tlv_bytes()?;
+    }
+    let mut attributes = false;
+    while !reader.is_finished() {
+      let tag = der::Tag::peek(reader)?;
+      attributes |=
+        tag.is_context_specific() && tag.number().value() == 0;
+      reader.tlv_bytes()?;
+    }
+    Ok(attributes)
+  })
 }
 
 /// Refuses the all zero key, which empty or zero input produces.
