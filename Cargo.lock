@@ -647,7 +647,7 @@ dependencies = [
  "futures-util",
  "http",
  "hyper-util",
- "mogh_auth_client",
+ "mogh_auth_client 11.1.1",
  "mogh_error",
  "mogh_logger",
  "mogh_pki",
@@ -1368,7 +1368,7 @@ name = "example_client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "mogh_auth_client",
+ "mogh_auth_client 12.0.0",
  "mogh_error",
  "mogh_resolver",
  "mogh_supporter",
@@ -1401,10 +1401,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "data-encoding",
  "envy",
  "example_client",
  "example_mock_idp",
- "mogh_auth_client",
+ "mogh_auth_client 12.0.0",
  "mogh_auth_server",
  "mogh_cache",
  "mogh_config",
@@ -2499,8 +2500,30 @@ dependencies = [
 [[package]]
 name = "mogh_auth_client"
 version = "11.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46922d6493990e28a1c228984385c36b89511811009d3b50017f979942bf5573"
 dependencies = [
  "anyhow",
+ "mogh_error",
+ "mogh_pki",
+ "mogh_resolver",
+ "rand 0.10.4",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "strum",
+ "typeshare-annotation",
+ "webauthn-rs-proto",
+ "zeroize",
+]
+
+[[package]]
+name = "mogh_auth_client"
+version = "12.0.0"
+dependencies = [
+ "anyhow",
+ "data-encoding",
  "mogh_error",
  "mogh_pki",
  "mogh_resolver",
@@ -2519,7 +2542,7 @@ dependencies = [
 
 [[package]]
 name = "mogh_auth_server"
-version = "11.1.1"
+version = "12.0.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2529,7 +2552,7 @@ dependencies = [
  "data-encoding",
  "http-body-util",
  "jsonwebtoken",
- "mogh_auth_client",
+ "mogh_auth_client 12.0.0",
  "mogh_error",
  "mogh_logger",
  "mogh_pki",
@@ -2568,7 +2591,7 @@ dependencies = [
 
 [[package]]
 name = "mogh_config"
-version = "5.0.7"
+version = "5.1.0"
 dependencies = [
  "cicada_loader",
  "colored",
@@ -2649,10 +2672,11 @@ dependencies = [
 
 [[package]]
 name = "mogh_pki"
-version = "4.1.1"
+version = "4.2.0"
 dependencies = [
  "anyhow",
  "arc-swap",
+ "aws-lc-rs",
  "clap",
  "colored",
  "curve25519-dalek",
@@ -2728,7 +2752,7 @@ dependencies = [
 
 [[package]]
 name = "mogh_server"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2756,7 +2780,7 @@ dependencies = [
 
 [[package]]
 name = "mogh_supporter"
-version = "5.0.2"
+version = "6.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2765,6 +2789,7 @@ dependencies = [
  "ed25519-dalek",
  "mogh_auth_server",
  "mogh_error",
+ "mogh_pki",
  "mogh_request_ip",
  "mogh_resolver",
  "serde",
