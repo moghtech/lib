@@ -131,11 +131,12 @@ navigation of the browser, which isn't affected.
 
 A client holding the private key of a signing key signs its requests
 instead of sending a credential: the scheme `mogh_auth_server` verifies,
-an Ed25519 signature over the host, method, path, a timestamp, a nonce
-and the sha256 of the body (the same one `mogh_auth_client`'s Rust
-`signature` module makes). The private key never leaves the client. It
-runs on WebCrypto, so it works in node (22 or later), Deno, Bun and the
-browser alike.
+signatures over the host, method, path, a timestamp, a nonce and the
+sha256 of the body (the same ones `mogh_auth_client`'s Rust `signature`
+module makes). The private key never leaves the client. It runs on
+WebCrypto, so it works in node (22 or later), Deno, Bun and the browser
+alike, as far as each has the algorithms (see
+[Post-quantum signatures](#post-quantum-signatures)).
 
 ```ts
 import { fetchSignedJson, requestSigner, signingKeys } from "mogh_auth_client";
@@ -162,8 +163,10 @@ const auth = MoghAuthClient(`${url}/auth`, { sign });
   shorter than 32 bytes. A value reading like the path of a key file is
   refused, as is a key of another algorithm. `generateSigningKey()`
   makes a new pair.
-- `requestSigner(keys, { address, host, headers })` signs each request
-  for the host of its url and its path and query, as they are sent. With
+- `requestSigner(keys, { address, host, headers, scheme })` signs each
+  request for the host of its url and its path and query, as they are
+  sent, with both keys where it can (`scheme`, see
+  [Post-quantum signatures](#post-quantum-signatures)). With
   an `address` (the server's: every request url has its origin and a
   path at or below its path) it signs the path after it, the one the
   server receives where a proxy in front of it strips a prefix. Paths
@@ -192,12 +195,80 @@ const auth = MoghAuthClient(`${url}/auth`, { sign });
   server takes like an api key's. `credentialHeaders` gives no headers
   for a signer, `credentialSigner` gives the signer.
 - The pieces, for a client sending requests its own way:
-  `signedRequestHeaders(keys, host, method, pathAndQuery, body)` makes
-  the five headers (`X-API-PUBLIC-KEY`, `X-API-HOST`, `X-API-TIMESTAMP`,
-  `X-API-NONCE`, `X-API-SIGNATURE`), `signedRequestHeadersForUrl` takes
-  the host and path from a url, `signRequest` / `signedMessage` sign and
-  spell the message, `urlHost` derives the host a request is signed for
-  (`example.com`, `10.0.0.5:9120`), `randomNonce` makes a nonce.
+  `signedRequestHeaders(keys, host, method, pathAndQuery, body, {
+  scheme })` makes the headers (`X-API-PUBLIC-KEY`,
+  `X-API-PQ-PUBLIC-KEY` when signed with both keys, `X-API-HOST`,
+  `X-API-TIMESTAMP`, `X-API-NONCE`, `X-API-SIGNATURE`:
+  `SIGNED_REQUEST_HEADERS`), `signedRequestHeadersForUrl` takes the
+  host and path from a url, `signRequestHybrid` / `hybridSignedMessage`
+  sign and spell the message of both keys, `signRequest` /
+  `signedMessage` those of the Ed25519 key alone, `urlHost` derives the
+  host a request is signed for (`example.com`, `10.0.0.5:9120`),
+  `randomNonce` makes a nonce. Make the headers with these rather than
+  by hand: the server verifies exactly what they sign.
+
+### Post-quantum signatures
+
+A quantum computer large enough would find the Ed25519 private key from
+its public key, and sign as the client. So every signing key has a
+second key, an ML-DSA-65 key (FIPS 204) derived from the same private
+key (as `mogh_pki` derives it: nothing new to keep or hand out), and the
+client signs each request with both. The server (mogh_auth 12 or later)
+verifies both, and keeps the fingerprint of the ML-DSA-65 key with the
+signing key: the key is then **enrolled**, and the server takes no
+request of it signed with the Ed25519 key alone any more (the default
+policy, `Types.PostQuantumSignatures.Enrolled`, see the server's README).
+
+- `signingKeys` derives the ML-DSA-65 key where the runtime's WebCrypto
+  has ML-DSA-65 (`keys.postQuantum`: its public key and `fingerprint`),
+  and requests are then signed with both keys (scheme `"hybrid"`): six
+  headers, `X-API-PQ-PUBLIC-KEY` (2632 characters) and an
+  `X-API-SIGNATURE` of 4500. That is about 7.2 KB of headers per
+  request: a reverse proxy in front of the server which caps a header
+  line or the request headers below 8 KB has to allow more. Where the
+  runtime has no ML-DSA-65, `keys.postQuantum` is `undefined`, and
+  requests are signed with the Ed25519 key alone (scheme `"ed25519"`:
+  five headers, what servers before 12 take).
+  `postQuantumSignaturesSupported()` tells which, found out once by
+  trying the algorithm (never by the version of the runtime). Only an
+  error which says the runtime lacks the algorithm (`NotSupportedError`,
+  or the `TypeError` of the unknown `raw-seed` key format) counts as
+  "no": any other failure rejects, it never quietly signs with one key.
+- Runtimes with ML-DSA-65 in WebCrypto: Node.js since 24.7 (per its
+  docs, built with OpenSSL 3.5 or later; it prints an experimental
+  warning on first use), Deno (2.9.8 tested) and Chromium (159, as
+  Playwright 1.65 ships it, tested). Check the browsers you support.
+- The scheme can be forced, on `requestSigner(keys, { scheme })` (and
+  `signedRequestHeaders` / `signedRequestHeadersForUrl`): `"ed25519"`
+  signs with the Ed25519 key alone, for a server before 12 (which
+  refuses the six headers with `401 X-API-SIGNATURE is not a signature
+  (64 bytes, base64)`); `"hybrid"` signs with both and rejects where the
+  runtime has no ML-DSA-65, rather than sign with one key.
+- Nothing is sent again with the other scheme: upgrade the server first.
+  `fetchSignedJson` adds a first line to the `trace` of the two
+  refusals which are about the scheme: a request signed with the Ed25519
+  key alone which the server refuses (`401`,
+  `POST_QUANTUM_SIGNATURE_REQUIRED`: the key is enrolled, or the server
+  takes nothing else) says why this client signed that way and where
+  it can sign with both, and a request signed with both keys which an
+  old server refuses points at `scheme: "ed25519"`. The server's `error`
+  stays as it is.
+- A key used from several clients: the first request any of them signs
+  with both keys enrolls it, and from then on every client has to sign
+  with both. Keep a key which must stay usable from a client without
+  ML-DSA-65 (an older client, a runtime without it) signing with the
+  Ed25519 key alone everywhere (`scheme: "ed25519"`), or give that
+  client a key of its own. A server whose policy is `optional` takes
+  both from an enrolled key. To take an enrollment back, delete the
+  key and register it again.
+- Registering a key enrolled from the start: `hybridPublicKey(keys)` is
+  the public key followed by the fingerprint of its ML-DSA-65 key
+  (`<public key>.<fingerprint>`, 105 characters, as `mogh_pki`'s key CLI
+  prints it), which `CreateSigningKey` takes as the `public_key`.
+  `generateSigningKey()` returns it too (`hybridPublicKey`, and
+  `postQuantumFingerprint`) where the runtime has ML-DSA-65. Only the
+  holder of the private key can tell the fingerprint: print it where
+  the key is.
 
 ## Login tokens
 

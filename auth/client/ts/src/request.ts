@@ -4,7 +4,15 @@
 // rejects with the same `RequestError`, which the UIs handle in one
 // place for auth and app requests alike.
 
-import { SIGNED_AT_ANOTHER_TIME, type RequestSigner } from "./signature.js";
+import {
+  API_PQ_PUBLIC_KEY_HEADER,
+  ML_DSA_RUNTIMES,
+  POST_QUANTUM_SIGNATURE_REQUIRED,
+  SIGNED_AT_ANOTHER_TIME,
+  postQuantumSignaturesSupported,
+  withoutSignatureHeaders,
+  type RequestSigner,
+} from "./signature.js";
 
 /**
  * A failed request, as the promises of `MoghAuthClient` and
@@ -363,7 +371,18 @@ function carriesOtherCredentials(headers: Record<string, string>): boolean {
  * sent along: behind a proxy doing basic auth, pass its credentials as
  * `Authorization: Basic ...`, which the server passes over next to the
  * signature. A url with credentials (`user:password@`) is refused,
- * naming that header: `fetch` does not send one.
+ * naming that header: `fetch` does not send one. The signature's own
+ * headers among `init.headers` are dropped: the signer's replace them.
+ *
+ * Nothing is sent again with the other signature scheme: a server is
+ * upgraded before its clients. But the two refusals which say the
+ * scheme is the matter get a first line in their `trace` saying what
+ * to do: a request signed with the Ed25519 key alone which the server
+ * refuses (`401`, `POST_QUANTUM_SIGNATURE_REQUIRED`: the key is
+ * enrolled, or the server takes nothing else), and a request signed
+ * with both keys which a server before mogh_auth 12 refuses (`401
+ * X-API-SIGNATURE is not a signature (64 bytes, base64)`). The server's
+ * `error` stays as it is.
  */
 export async function fetchSignedResponse(
   input: string | URL,
@@ -396,8 +415,10 @@ export async function fetchSignedResponse(
   if (carriesOtherCredentials(headers)) {
     throw requestFailed(new Error(OTHER_CREDENTIALS));
   }
+  // The headers of the last attempt: whether it was signed with both
+  // keys tells a refusal of the scheme apart.
+  let signed: Record<string, string> = {};
   const attempt = async (): Promise<Response> => {
-    let signed: Record<string, string>;
     try {
       signed = await sign({ method, url, body });
     } catch (error) {
@@ -413,7 +434,7 @@ export async function fetchSignedResponse(
         ...init,
         method,
         body,
-        headers: { ...headers, ...signed },
+        headers: { ...withoutSignatureHeaders(headers), ...signed },
         redirect: init.redirect ?? "error",
         credentials: init.credentials ?? "omit",
       });
@@ -446,8 +467,81 @@ export async function fetchSignedResponse(
     }
     response = await attempt();
   }
-  if (response.status !== 200) throw await responseError(response);
+  if (response.status !== 200) {
+    throw await signedResponseError(response, signed);
+  }
   return response;
+}
+
+/**
+ * How a server before mogh_auth 12 refuses a request signed with both
+ * keys: it takes the Ed25519 signature alone, and finds a signature of
+ * 3373 bytes. A 12 server says this of a request without
+ * `X-API-PQ-PUBLIC-KEY` only, and adds `HYBRID_SIGNATURE_WITHOUT_KEY`
+ * when the signature is one of both keys.
+ */
+const NOT_AN_ED25519_SIGNATURE =
+  "X-API-SIGNATURE is not a signature (64 bytes, base64)";
+
+/**
+ * What a 12 server adds to `NOT_AN_ED25519_SIGNATURE` for a signature
+ * of both keys whose `X-API-PQ-PUBLIC-KEY` didn't arrive.
+ */
+const HYBRID_SIGNATURE_WITHOUT_KEY =
+  "it is a hybrid signature, which comes with X-API-PQ-PUBLIC-KEY";
+
+/**
+ * `responseError` of the answer to a signed request (`signed`, its
+ * headers), with a first `trace` line saying what to do when the
+ * server refused how it was signed (see `fetchSignedResponse`).
+ */
+async function signedResponseError(
+  response: Response,
+  signed: Record<string, string>,
+): Promise<RequestError> {
+  const refused = await responseError(response);
+  if (refused.status !== 401 || !refused.server) return refused;
+  const hybrid = Object.keys(signed).some(
+    (name) => name.toLowerCase() === API_PQ_PUBLIC_KEY_HEADER,
+  );
+  const hint = await signatureSchemeHint(refused.result.error, hybrid);
+  if (!hint) return refused;
+  return {
+    ...refused,
+    result: {
+      ...refused.result,
+      trace: [hint, ...(refused.result.trace ?? [])],
+    },
+  };
+}
+
+/**
+ * What the client does about a `401` which refuses how a request was
+ * signed (`hybrid`: with both keys), `undefined` for any other.
+ */
+async function signatureSchemeHint(
+  error: string,
+  hybrid: boolean,
+): Promise<string | undefined> {
+  if (!hybrid && error.startsWith(POST_QUANTUM_SIGNATURE_REQUIRED)) {
+    let supported: boolean | undefined;
+    try {
+      supported = await postQuantumSignaturesSupported();
+    } catch {
+      // Unknown: the hint names both causes.
+    }
+    if (supported === false) {
+      return `This client signed with the Ed25519 key alone: the WebCrypto of this runtime has no ML-DSA-65, which the signature of both keys needs. Send the requests of this key from a runtime which has it (${ML_DSA_RUNTIMES}), where mogh_auth_client signs with both keys by default`;
+    }
+    return 'This client signed with the Ed25519 key alone: its signer is set to (scheme "ed25519"), or its keys have no ML-DSA-65 key. Sign with both keys: keys from signingKeys, and no scheme (or "hybrid")';
+  }
+  if (hybrid && error.startsWith(NOT_AN_ED25519_SIGNATURE)) {
+    if (error.includes(HYBRID_SIGNATURE_WITHOUT_KEY)) {
+      return "The request carried X-API-PQ-PUBLIC-KEY, which didn't reach the server: something in front of it drops the header (eg. a proxy with a limit on header size: the signature headers come to about 7.2 KB)";
+    }
+    return 'This client signed with both keys (Ed25519 and ML-DSA-65), which a server before mogh_auth 12 doesn\'t take: upgrade the server, or sign with the Ed25519 key alone until then (scheme "ed25519", an option of requestSigner and signedRequestHeaders)';
+  }
+  return undefined;
 }
 
 /**

@@ -46,19 +46,28 @@ export type { ClientCredential, RequestError } from "./request.js";
 export {
   API_HOST_HEADER,
   API_NONCE_HEADER,
+  API_PQ_PUBLIC_KEY_HEADER,
   API_PUBLIC_KEY_HEADER,
   API_SIGNATURE_HEADER,
   API_TIMESTAMP_HEADER,
+  HYBRID_SIGNED_REQUEST_VERSION,
+  POST_QUANTUM_SIGNATURE_REQUIRED,
   SIGNED_AT_ANOTHER_TIME,
   SIGNED_FOR_ANOTHER_HOST,
+  SIGNED_REQUEST_HEADERS,
   SIGNED_REQUEST_VERSION,
   bodySha256,
   checkSignedRequest,
   generateSigningKey,
+  hybridPublicKey,
+  hybridSignedMessage,
   looksLikeAPath,
+  postQuantumSignaturesSupported,
   randomNonce,
   requestSigner,
   signRequest,
+  signRequestHybrid,
+  signatureScheme,
   signedMessage,
   signedRequestHeaders,
   signedRequestHeadersForUrl,
@@ -68,7 +77,15 @@ export {
   validHost,
   validNonce,
 } from "./signature.js";
-export type { RequestSigner, SignedRequest, SigningKeys } from "./signature.js";
+export type {
+  HybridRequestSignature,
+  PostQuantumKey,
+  RequestSigner,
+  SignatureOptions,
+  SignatureScheme,
+  SignedRequest,
+  SigningKeys,
+} from "./signature.js";
 export type { LoginResponses, ManageResponses };
 
 /**
