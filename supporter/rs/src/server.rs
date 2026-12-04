@@ -61,7 +61,8 @@ use crate::{
     GetSupporterKeyInfo, SetSupporterBranding, SetSupporterKey,
     SupporterKeyInfo, SupporterKeySource,
   },
-  compact_key, decode_nonce, root_key_id,
+  compact_key, decode_nonce,
+  root::root_keys_in_use,
 };
 
 /// What an app provides to serve supporter keys, implemented on its
@@ -88,8 +89,14 @@ pub trait SupporterImpl: AuthImpl {
   /// ([crate::check_root_keys]). Only a test harness trusts the test
   /// root of [crate::fixture].
   ///
-  /// An entry is the Ed25519 public key as base64 SPKI DER. Its id
-  /// is derived from it, and logged at startup ([init]).
+  /// An entry is the Ed25519 public key as base64 SPKI DER, alone
+  /// or followed by `.` and the root's ML-DSA-65 public key as
+  /// base64 SPKI DER. Given with its ML-DSA-65 key, a root takes
+  /// only keys which carry its post-quantum signature too
+  /// ([SupporterKey::verify]). The id of an entry is derived from
+  /// its Ed25519 key, and logged at startup ([init]) with the
+  /// algorithms the root is given with. The list is read as a
+  /// whole: while an entry is no root key, no key verifies.
   fn supporter_root_keys(&self) -> &'static [&'static str];
 
   /// The key kept by [Self::store_supporter_key], if any. Read once
@@ -173,23 +180,17 @@ pub async fn init<I: SupporterImpl>() -> anyhow::Result<()> {
   // The root keys of this build, by the ids derived from them: to
   // compare with what the platform published. A hardcoded key copied
   // wrong would otherwise silently verify nothing.
-  let mut root_key_ids = Vec::new();
-  for (i, root) in imp.supporter_root_keys().iter().enumerate() {
-    match root_key_id(root) {
-      Ok(id) => root_key_ids.push(id),
-      Err(e) => warn!(
-        "The supporter root key at position {} of this build is not valid | {e}",
-        i + 1
-      ),
+  match root_keys_in_use(imp.supporter_root_keys()) {
+    Ok(root_keys) if root_keys.is_empty() => {
+      debug!("This build trusts no supporter root key")
     }
-  }
-  if root_key_ids.is_empty() {
-    debug!("This build trusts no supporter root key");
-  } else {
-    info!(
+    Ok(root_keys) => info!(
       "Supporter keys are verified under the root keys {}",
-      root_key_ids.join(", ")
-    );
+      root_keys.join(", ")
+    ),
+    Err((position, e)) => warn!(
+      "The supporter root key at position {position} of this build is not valid, and no supporter key verifies while it is not | {e}",
+    ),
   }
   let stored = imp
     .load_stored_supporter_key()
@@ -474,13 +475,15 @@ impl Resolve<SupporterArgs> for GetSupporterKey {
       .status_code(StatusCode::BAD_REQUEST)?;
     // Only a key which verifies under the app's root keys: nothing
     // is signed with the instance key of another one.
-    Ok(
-      CURRENT
-        .load()
-        .as_ref()
-        .filter(|current| current.verified.is_ok())
-        .map(|current| current.key.respond(&nonce)),
-    )
+    CURRENT
+      .load()
+      .as_ref()
+      .filter(|current| current.verified.is_ok())
+      .map(|current| current.key.respond(&nonce))
+      .transpose()
+      // Only the post-quantum signature of the nonce can fail.
+      .context("Failed to sign the nonce")
+      .map_err(Into::into)
   }
 }
 

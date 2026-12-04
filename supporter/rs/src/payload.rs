@@ -5,8 +5,15 @@ use typeshare::typeshare;
 
 use crate::cbor::{self, Value};
 
-/// The format version this crate reads: the `v` of a payload.
+/// The format version (the `v` of a payload) of a key signed with
+/// Ed25519 alone: three parts, the root signature over `P || I2`.
 pub const FORMAT_VERSION: u64 = 1;
+
+/// The format version (the `v` of a payload) of a key with a
+/// post-quantum signature: four parts, the root's Ed25519 and
+/// ML-DSA-65 signatures over `P || I2 || F` (`root_message`). The
+/// fields of the payload are the same.
+pub const HYBRID_FORMAT_VERSION: u64 = 2;
 
 /// The most bytes a payload may have.
 pub const MAX_PAYLOAD_BYTES: usize = 4096;
@@ -60,7 +67,9 @@ impl std::str::FromStr for Tier {
 /// over it verifies ([crate::SupporterKey::verify]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Payload {
-  /// `v`. Only [FORMAT_VERSION] is valid.
+  /// `v`: [FORMAT_VERSION] for a key signed with Ed25519 alone,
+  /// [HYBRID_FORMAT_VERSION] for a key with a post-quantum
+  /// signature. Nothing else is valid.
   pub version: u64,
   /// `k`: the id of the root key which signed the key, see
   /// [crate::root_key_id] ([Self::root_key_id_hex]).

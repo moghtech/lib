@@ -82,9 +82,33 @@ fn malformed_keys_are_rejected() {
   assert_eq!(err(""), ParseError::Empty);
   assert_eq!(err(" \n"), ParseError::Empty);
   assert_eq!(err(&format!("{p}.{sp}")), ParseError::Parts(2));
+  // A fourth part is the post-quantum root signature.
   assert_eq!(
     err(&format!("{p}.{sp}.{i1}.{i1}")),
-    ParseError::Parts(4)
+    ParseError::Length {
+      part: "post-quantum root signature",
+      expected: 3309,
+      got: 32
+    }
+  );
+  assert_eq!(
+    err(&format!("{p}.{sp}.{i1}.")),
+    ParseError::EmptyPart("post-quantum root signature")
+  );
+  assert!(matches!(
+    err(&format!("{p}.{sp}.{i1}.=")),
+    ParseError::Base64 {
+      part: "post-quantum root signature",
+      ..
+    }
+  ));
+  assert_eq!(
+    err(&format!("{p}.{sp}.{i1}.{i1}.{i1}")),
+    ParseError::Parts(5)
+  );
+  assert_eq!(
+    err("a.b").to_string(),
+    "The key has 2 parts separated by `.`, expected 3, or 4 with a post-quantum signature"
   );
   assert_eq!(
     err(&format!("{p}..{i1}")),
@@ -177,17 +201,26 @@ fn malformed_keys_are_rejected() {
 
 #[test]
 fn responds_with_the_fixture_signature() {
-  let response = key().respond(&nonce());
+  let response = key().respond(&nonce()).unwrap();
   assert_eq!(response, fixture::response());
   assert_eq!(response.nonce_sig, fixture::NONCE_SIG);
   // Deterministic.
-  assert_eq!(key().respond(&nonce()), response);
+  assert_eq!(key().respond(&nonce()).unwrap(), response);
   // Another nonce, another signature.
-  assert_ne!(key().respond(&[2; 32]).nonce_sig, response.nonce_sig);
+  assert_ne!(
+    key().respond(&[2; 32]).unwrap().nonce_sig,
+    response.nonce_sig
+  );
   // The same key for another app signs another message.
   let cicada = SupporterKey::parse("cicada", fixture::KEY).unwrap();
-  assert_ne!(cicada.respond(&nonce()).nonce_sig, response.nonce_sig);
-  assert_eq!(cicada.respond(&nonce()).payload, response.payload);
+  assert_ne!(
+    cicada.respond(&nonce()).unwrap().nonce_sig,
+    response.nonce_sig
+  );
+  assert_eq!(
+    cicada.respond(&nonce()).unwrap().payload,
+    response.payload
+  );
 }
 
 #[test]
@@ -385,17 +418,32 @@ fn verifies_under_the_fixture_root() {
   let key = key();
   let payload = key.verify(&[fixture::ROOT]).unwrap();
   assert_eq!(payload.name, fixture::NAME);
-  // Several roots, this one among them.
-  // Another key (the example key of RFC 8410), and an entry which
-  // is no key at all: passed over.
+  // Several roots, this one among them, next to another key (the
+  // example key of RFC 8410).
   let other =
     "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=";
+  for roots in [[other, fixture::ROOT], [fixture::ROOT, other]] {
+    assert_eq!(key.verify(&roots).unwrap().name, fixture::NAME);
+  }
+  // The list is read as a whole: an entry which is no key at all
+  // fails every key, wherever it stands, and is named by its
+  // position.
+  for (roots, position) in [
+    (["not a key", fixture::ROOT, other], 1),
+    ([other, "not a key", fixture::ROOT], 2),
+    ([other, fixture::ROOT, "not a key"], 3),
+  ] {
+    assert_eq!(
+      key.verify(&roots),
+      Err(VerifyError::RootKey {
+        position,
+        error: RootKeyError::Base64
+      })
+    );
+  }
   assert_eq!(
-    key
-      .verify(&[other, "not a key", fixture::ROOT])
-      .unwrap()
-      .name,
-    fixture::NAME
+    key.verify(&[fixture::ROOT, ""]).unwrap_err().to_string(),
+    "The root key at position 2 of this build is not valid | The root key is not the SPKI DER of an Ed25519 key"
   );
 
   // The root is found by the id derived from its key: without it,
@@ -408,12 +456,16 @@ fn verifies_under_the_fixture_root() {
     key.verify(&[other]),
     Err(VerifyError::UnknownRoot(fixture::ROOT_KEY_ID.into()))
   );
-  // An entry copied wrong is another key, or none.
+  // An entry copied wrong is another key, or none: here a point of
+  // small order.
   assert_eq!(
     key.verify(&[
       "MCowBQYDK2VwAyEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
     ]),
-    Err(VerifyError::UnknownRoot(fixture::ROOT_KEY_ID.into()))
+    Err(VerifyError::RootKey {
+      position: 1,
+      error: RootKeyError::Invalid
+    })
   );
 
   let cicada = SupporterKey::parse("cicada", fixture::KEY).unwrap();
@@ -513,8 +565,10 @@ fn test_keys_are_minted_under_the_test_root() {
   assert_eq!(payload.name, long);
   // It answers a nonce like any key.
   let nonce = decode_nonce(fixture::NONCE).unwrap();
-  let answer =
-    SupporterKey::parse("komodo", &key).unwrap().respond(&nonce);
+  let answer = SupporterKey::parse("komodo", &key)
+    .unwrap()
+    .respond(&nonce)
+    .unwrap();
   assert_eq!(answer.nonce_sig.len(), 86);
 }
 
@@ -636,11 +690,11 @@ fn load_ignores_what_does_not_parse() {
   let key =
     SupporterKey::load(fixture::APP, fixture::KEY, &[]).unwrap();
   assert!(key.verify(&[]).is_err());
-  assert_eq!(key.respond(&nonce()), fixture::response());
+  assert_eq!(key.respond(&nonce()).unwrap(), fixture::response());
   let key =
     SupporterKey::load(fixture::APP, fixture::KEY, &[fixture::ROOT])
       .unwrap();
-  assert_eq!(key.respond(&nonce()), fixture::response());
+  assert_eq!(key.respond(&nonce()).unwrap(), fixture::response());
 }
 
 #[test]
@@ -1204,7 +1258,8 @@ mod shared_vectors {
   use serde_json::{Value, json};
 
   use crate::{
-    CborValue, SupporterBranding, decode_cbor, root_key_id,
+    CborValue, SignedSupporterKey, SupporterBranding, SupporterKey,
+    decode_cbor, fixture, root_key_id, root_key_post_quantum,
   };
 
   const VECTORS: &str = include_str!("../../test_vectors.json");
@@ -1317,14 +1372,180 @@ mod shared_vectors {
         expected_error(&entry, "id"),
       ) {
         (Ok(id), None) => {
-          assert_eq!(id, text(&entry, "id"), "{entry}")
+          assert_eq!(id, text(&entry, "id"), "{entry}");
+          // Whether the entry gives the ML-DSA-65 key too.
+          assert_eq!(
+            root_key_post_quantum(text(&entry, "key"))
+              .unwrap()
+              .is_some(),
+            entry["post_quantum"].as_bool().unwrap_or(false),
+            "{entry}"
+          );
         }
         (Err(e), Some(error)) => {
-          assert_eq!(e.to_string(), error, "{entry}")
+          assert_eq!(e.to_string(), error, "{entry}");
+          assert_eq!(
+            root_key_post_quantum(text(&entry, "key"))
+              .unwrap_err()
+              .to_string(),
+            error,
+            "{entry}"
+          );
         }
         (Ok(id), Some(_)) => panic!("{entry} has the id {id}"),
         (Err(e), None) => panic!("{entry} failed: {e}"),
       }
+    }
+  }
+
+  /// The fixture the typescript tests verify is the one of this
+  /// crate.
+  #[test]
+  fn hybrid_fixture() {
+    let entries = entries("hybrid_fixture");
+    assert_eq!(entries.len(), 1);
+    let entry = &entries[0];
+    assert_eq!(text(entry, "app"), fixture::APP);
+    assert_eq!(text(entry, "root"), fixture::ROOT);
+    assert_eq!(text(entry, "hybrid_root"), fixture::HYBRID_ROOT);
+    assert_eq!(text(entry, "key"), fixture::HYBRID_KEY);
+    assert_eq!(
+      text(entry, "payload_hex"),
+      fixture::HYBRID_PAYLOAD_HEX
+    );
+    assert_eq!(text(entry, "nonce"), fixture::NONCE);
+    let response: SignedSupporterKey =
+      serde_json::from_value(entry["response"].clone()).unwrap();
+    assert_eq!(response, fixture::hybrid_response());
+  }
+
+  /// What other implementations of ML-DSA-65 signed, the one of this
+  /// crate verifies (aws-lc, through mogh_pki), and nothing near it.
+  #[test]
+  fn ml_dsa_65() {
+    use mogh_pki::pq::PqPublicKey;
+
+    for entry in entries("ml_dsa_65") {
+      let raw = BASE64URL_NOPAD
+        .decode(text(&entry, "public_key").as_bytes())
+        .unwrap();
+      let key = PqPublicKey::from_raw_bytes(&raw).unwrap();
+      let signatures = entry["signatures"].as_array().unwrap();
+      assert!(!signatures.is_empty());
+      for signed in signatures {
+        let why = text(signed, "why");
+        let message = HEXLOWER
+          .decode(text(signed, "message_hex").as_bytes())
+          .unwrap();
+        let signature = BASE64URL_NOPAD
+          .decode(text(signed, "signature").as_bytes())
+          .unwrap();
+        key
+          .verify(&message, &signature)
+          .unwrap_or_else(|e| panic!("{why} does not verify: {e:#}"));
+
+        // Nothing near it verifies: another message,
+        let mut longer = message.clone();
+        longer.push(0);
+        assert!(key.verify(&longer, &signature).is_err(), "{why}");
+        assert!(key.verify(&[], &signature).is_err(), "{why}");
+        // a signature changed by one bit, shortened, lengthened,
+        // empty,
+        for at in [0, 100, signature.len() - 1] {
+          let mut changed = signature.clone();
+          changed[at] ^= 1;
+          assert!(
+            key.verify(&message, &changed).is_err(),
+            "{why} {at}"
+          );
+        }
+        assert!(
+          key
+            .verify(&message, &signature[..signature.len() - 1])
+            .is_err(),
+          "{why}"
+        );
+        let mut longer = signature.clone();
+        longer.push(0);
+        assert!(key.verify(&message, &longer).is_err(), "{why}");
+        assert!(key.verify(&message, &[]).is_err(), "{why}");
+        // or a key changed by one bit, or shortened.
+        let mut changed = raw.clone();
+        changed[1000] ^= 1;
+        assert!(
+          PqPublicKey::from_raw_bytes(&changed)
+            .unwrap()
+            .verify(&message, &signature)
+            .is_err(),
+          "{why}"
+        );
+        assert!(
+          PqPublicKey::from_raw_bytes(&raw[..raw.len() - 1]).is_err(),
+          "{why}"
+        );
+      }
+    }
+  }
+
+  /// Why a root key's ML-DSA-65 key is checked: under these, the
+  /// algorithm itself verifies a signature anyone writes.
+  #[test]
+  fn ml_dsa_65_weak_keys() {
+    use mogh_pki::pq::PqPublicKey;
+
+    let (ed25519, _) = fixture::HYBRID_ROOT.split_once('.').unwrap();
+    for entry in entries("ml_dsa_65_weak_keys") {
+      let why = text(&entry, "why");
+      let raw = BASE64URL_NOPAD
+        .decode(text(&entry, "public_key").as_bytes())
+        .unwrap();
+      let message = HEXLOWER
+        .decode(text(&entry, "message_hex").as_bytes())
+        .unwrap();
+      // The signature anyone writes: the challenge, `z` = 0 (each
+      // coefficient written as 2^19 less it, 20 bits) and no hints.
+      let mut signature = HEXLOWER
+        .decode(text(&entry, "challenge_hex").as_bytes())
+        .unwrap();
+      for _ in 0..640 {
+        signature.extend_from_slice(&[0, 0, 0x08, 0, 0x80]);
+      }
+      signature.extend_from_slice(&[0; 61]);
+      let key = PqPublicKey::from_raw_bytes(&raw).unwrap();
+      // If this fails, the ML-DSA-65 implementation refuses the key
+      // or the signature itself now, and the entry can go.
+      key.verify(&message, &signature).unwrap_or_else(|e| {
+        panic!("{why}: the signature does not verify: {e:#}")
+      });
+      // As the ML-DSA-65 key of a root, it is refused.
+      assert_eq!(
+        root_key_id(&format!("{ed25519}.{key}")),
+        Err(crate::RootKeyError::PostQuantumWeak),
+        "{why}"
+      );
+    }
+  }
+
+  /// Keys another implementation issued: what it signs, this crate
+  /// verifies, and both derive the same ML-DSA-65 instance key.
+  #[test]
+  fn issued_keys() {
+    for entry in entries("issued_keys") {
+      let key =
+        SupporterKey::parse(text(&entry, "app"), text(&entry, "key"))
+          .unwrap_or_else(|e| panic!("{entry} does not parse: {e}"));
+      for root in [fixture::ROOT, fixture::HYBRID_ROOT] {
+        let payload = key
+          .verify(&[root])
+          .unwrap_or_else(|e| panic!("{entry} does not verify: {e}"));
+        assert_eq!(payload.name, text(&entry, "name"));
+        assert_eq!(payload.version, crate::HYBRID_FORMAT_VERSION);
+      }
+      assert_eq!(
+        BASE64URL_NOPAD
+          .encode(key.instance_public_key_post_quantum().unwrap()),
+        text(&entry, "instance_public_key_post_quantum")
+      );
     }
   }
 
@@ -1365,5 +1586,1018 @@ mod shared_vectors {
         }
       }
     }
+  }
+}
+
+/// Keys with a post-quantum signature, and root keys given with
+/// their ML-DSA-65 key.
+mod post_quantum {
+  use data_encoding::{BASE64, BASE64URL_NOPAD, HEXLOWER};
+  use ed25519_dalek::{Signer as _, SigningKey};
+  use mogh_pki::pq::{self, PqPublicKey, PqSigningKey};
+
+  use crate::{
+    FORMAT_VERSION, HYBRID_FORMAT_VERSION, ParseError, RootKeyError,
+    RootKeysError, SupporterKey, Tier, VerifyError, check_root_keys,
+    decode_nonce, fixture, hybrid_root_key_of_seed, issue_key,
+    nonce_message, post_quantum_fingerprint, root_key_bytes,
+    root_key_id, root_key_post_quantum, root_message,
+  };
+
+  fn key() -> SupporterKey {
+    SupporterKey::parse(fixture::APP, fixture::KEY).unwrap()
+  }
+
+  fn hybrid_key() -> SupporterKey {
+    SupporterKey::parse(fixture::APP, fixture::HYBRID_KEY).unwrap()
+  }
+
+  fn hybrid_parts() -> [&'static str; 4] {
+    let parts = fixture::HYBRID_KEY.split('.').collect::<Vec<_>>();
+    parts.try_into().expect("the hybrid key has 4 parts")
+  }
+
+  fn nonce() -> [u8; 32] {
+    decode_nonce(fixture::NONCE).unwrap()
+  }
+
+  /// The instance private key of both fixture keys.
+  fn instance_seed() -> [u8; 32] {
+    BASE64URL_NOPAD
+      .decode(hybrid_parts()[2].as_bytes())
+      .unwrap()
+      .try_into()
+      .unwrap()
+  }
+
+  /// The payload of the fixture keys with another format version.
+  fn payload_with_version(version: u8) -> Vec<u8> {
+    let mut payload =
+      HEXLOWER.decode(fixture::PAYLOAD_HEX.as_bytes()).unwrap();
+    // `a8` the map, `61 76` the key `v`, then its value.
+    assert_eq!(payload[..4], [0xa8, 0x61, 0x76, 0x01]);
+    payload[3] = version;
+    payload
+  }
+
+  /// A key signed with Ed25519 alone under the test root, as the
+  /// platform signs one: over `P || I2`.
+  fn classical_key(payload: &[u8]) -> String {
+    let seed = instance_seed();
+    let instance = SigningKey::from_bytes(&seed).verifying_key();
+    let signature = SigningKey::from_bytes(&fixture::ROOT_SEED)
+      .sign(&root_message(payload, instance.as_bytes(), None));
+    format!(
+      "{}.{}.{}",
+      BASE64URL_NOPAD.encode(payload),
+      BASE64URL_NOPAD.encode(&signature.to_bytes()),
+      BASE64URL_NOPAD.encode(&seed)
+    )
+  }
+
+  #[test]
+  fn the_hybrid_fixture_parses_and_derives_both_instance_keys() {
+    let [p, sp, i1, spq] = hybrid_parts();
+    assert_eq!(p, fixture::HYBRID_PAYLOAD);
+    assert_eq!(sp, fixture::HYBRID_PAYLOAD_SIG);
+    assert_eq!(spq, fixture::HYBRID_PAYLOAD_SIG_POST_QUANTUM);
+    // The same supporter and instance key as the key without a
+    // post-quantum signature, with the other format version.
+    assert_eq!(i1, fixture::KEY.rsplit('.').next().unwrap());
+    assert_eq!(
+      HEXLOWER
+        .decode(fixture::HYBRID_PAYLOAD_HEX.as_bytes())
+        .unwrap(),
+      payload_with_version(2)
+    );
+
+    let key = hybrid_key();
+    assert!(key.has_post_quantum_signature());
+    assert!(!self::key().has_post_quantum_signature());
+    assert_eq!(key.payload(), payload_with_version(2));
+    assert_eq!(
+      BASE64URL_NOPAD.encode(key.instance_public_key()),
+      fixture::INSTANCE_PUBLIC_KEY
+    );
+    assert_eq!(key.payload_sig_post_quantum().unwrap().len(), 3309);
+    let instance_public_key =
+      key.instance_public_key_post_quantum().unwrap();
+    assert_eq!(instance_public_key.len(), 1952);
+    assert_eq!(
+      BASE64URL_NOPAD.encode(instance_public_key),
+      fixture::INSTANCE_PUBLIC_KEY_POST_QUANTUM
+    );
+    assert_eq!(self::key().payload_sig_post_quantum(), None);
+    assert_eq!(self::key().instance_public_key_post_quantum(), None);
+
+    // The ML-DSA-65 instance key is the one mogh_pki derives from
+    // the Ed25519 seed of a signing key.
+    let derived = PqSigningKey::from_seed(
+      &pq::seed_of_signature_key(&instance_seed()).unwrap(),
+    )
+    .unwrap();
+    let der = derived.public_key().to_der().unwrap();
+    assert_eq!(&der[der.len() - 1952..], instance_public_key);
+
+    let payload = key.decode_payload().unwrap();
+    assert_eq!(payload.version, HYBRID_FORMAT_VERSION);
+    assert_eq!(payload.name, fixture::NAME);
+    assert_eq!(payload.id_string(), fixture::ID);
+    assert_eq!(payload.root_key_id_hex(), fixture::ROOT_KEY_ID);
+  }
+
+  #[test]
+  fn the_root_message_ends_in_the_fingerprint() {
+    let key = hybrid_key();
+    let instance_public_key =
+      key.instance_public_key_post_quantum().unwrap();
+    let fingerprint =
+      post_quantum_fingerprint(instance_public_key).unwrap();
+    // The fingerprint mogh_pki gives the key, there in base64.
+    assert_eq!(
+      BASE64.encode(&fingerprint),
+      PqPublicKey::from_raw_bytes(instance_public_key)
+        .unwrap()
+        .fingerprint()
+        .as_str()
+    );
+    let mut expected = payload_with_version(2);
+    expected.extend_from_slice(key.instance_public_key());
+    expected.extend_from_slice(&fingerprint);
+    assert_eq!(key.root_message(), expected);
+    assert_eq!(
+      root_message(
+        key.payload(),
+        key.instance_public_key(),
+        Some(&fingerprint)
+      ),
+      expected
+    );
+    // Without a post-quantum signature: `P || I2`.
+    let classical = self::key();
+    let mut expected = payload_with_version(1);
+    expected.extend_from_slice(classical.instance_public_key());
+    assert_eq!(classical.root_message(), expected);
+
+    // Not a key: any other length.
+    assert!(post_quantum_fingerprint(&[0; 1951]).is_err());
+    assert!(post_quantum_fingerprint(&[]).is_err());
+  }
+
+  #[test]
+  fn how_a_root_key_is_given_decides_which_signatures_a_key_needs() {
+    let id = fixture::ROOT_KEY_ID.to_string();
+    // Without a post-quantum signature: under the root key given as
+    // its Ed25519 key alone.
+    assert_eq!(
+      key().verify(&[fixture::ROOT]).unwrap().version,
+      FORMAT_VERSION
+    );
+    assert_eq!(
+      key().verify(&[fixture::HYBRID_ROOT]),
+      Err(VerifyError::PostQuantumRequired(id.clone()))
+    );
+    assert_eq!(
+      VerifyError::PostQuantumRequired(id.clone()).to_string(),
+      "The key has no post-quantum signature, which the root key fe812c12f3ab4ce6 requires here: get the current key from mogh.tech"
+    );
+    // With one: both ways. A build which does not know the
+    // ML-DSA-65 key of the root still takes the key.
+    for roots in [[fixture::ROOT], [fixture::HYBRID_ROOT]] {
+      let payload = hybrid_key().verify(&roots).unwrap();
+      assert_eq!(payload.version, HYBRID_FORMAT_VERSION);
+      assert_eq!(payload.name, fixture::NAME);
+      assert_eq!(payload.tier, fixture::TIER);
+    }
+    // A root key listed both ways: the entry with the ML-DSA-65 key
+    // counts, in either order.
+    for roots in [
+      [fixture::ROOT, fixture::HYBRID_ROOT],
+      [fixture::HYBRID_ROOT, fixture::ROOT],
+    ] {
+      assert_eq!(
+        key().verify(&roots),
+        Err(VerifyError::PostQuantumRequired(id.clone()))
+      );
+      hybrid_key().verify(&roots).unwrap();
+    }
+    // Another root, with or without its post-quantum key, stands in
+    // for neither.
+    let other = hybrid_root_key_of_seed(&[9; 32]).unwrap();
+    for key in [key(), hybrid_key()] {
+      assert_eq!(
+        key.verify(&[&other]),
+        Err(VerifyError::UnknownRoot(id.clone()))
+      );
+    }
+    // The app is checked as before.
+    let cicada =
+      SupporterKey::parse("cicada", fixture::HYBRID_KEY).unwrap();
+    assert_eq!(
+      cicada.verify(&[fixture::HYBRID_ROOT]),
+      Err(VerifyError::OtherApp {
+        key_app: "komodo".into(),
+        app: "cicada".into()
+      })
+    );
+  }
+
+  #[test]
+  fn tampering_fails_the_post_quantum_signature() {
+    let [p, sp, i1, spq] = hybrid_parts();
+    let parse =
+      |key: String| SupporterKey::parse(fixture::APP, &key).unwrap();
+
+    // A bit of the ML-DSA-65 signature, first, middle and last byte.
+    let sig = BASE64URL_NOPAD.decode(spq.as_bytes()).unwrap();
+    for at in [0, sig.len() / 2, sig.len() - 1] {
+      let mut sig = sig.clone();
+      sig[at] ^= 1;
+      let key = parse(format!(
+        "{p}.{sp}.{i1}.{}",
+        BASE64URL_NOPAD.encode(&sig)
+      ));
+      assert_eq!(
+        key.verify(&[fixture::HYBRID_ROOT]),
+        Err(VerifyError::PostQuantumSignature),
+        "byte {at}"
+      );
+      // Where the root is given without its ML-DSA-65 key, that
+      // signature can't be checked: the Ed25519 one decides.
+      key.verify(&[fixture::ROOT]).unwrap();
+    }
+
+    // A signature of another message by the same root key.
+    let other = issue_key(
+      &fixture::ROOT_SEED,
+      &payload_with_version(2),
+      &[5; 32],
+    )
+    .unwrap();
+    let other_sig = other.rsplit('.').next().unwrap();
+    assert_eq!(
+      parse(format!("{p}.{sp}.{i1}.{other_sig}"))
+        .verify(&[fixture::HYBRID_ROOT]),
+      Err(VerifyError::PostQuantumSignature)
+    );
+
+    // The right signature, under a root given with another
+    // ML-DSA-65 key.
+    let other_root = hybrid_root_key_of_seed(&[9; 32]).unwrap();
+    let (_, other_post_quantum) = other_root.split_once('.').unwrap();
+    let swapped = format!("{}.{other_post_quantum}", fixture::ROOT);
+    assert_eq!(root_key_id(&swapped).unwrap(), fixture::ROOT_KEY_ID);
+    assert_eq!(
+      hybrid_key().verify(&[&swapped]),
+      Err(VerifyError::PostQuantumSignature)
+    );
+
+    // The payload, the Ed25519 signature or the instance key
+    // changed: the Ed25519 signature fails first.
+    let mut payload = BASE64URL_NOPAD.decode(p.as_bytes()).unwrap();
+    let at = payload.windows(4).position(|w| w == b"Acme").unwrap();
+    payload[at] = b'B';
+    let mut ed25519 = BASE64URL_NOPAD.decode(sp.as_bytes()).unwrap();
+    ed25519[0] ^= 1;
+    for key in [
+      format!("{}.{sp}.{i1}.{spq}", BASE64URL_NOPAD.encode(&payload)),
+      format!("{p}.{}.{i1}.{spq}", BASE64URL_NOPAD.encode(&ed25519)),
+      format!("{p}.{sp}.{}.{spq}", BASE64URL_NOPAD.encode(&[7; 32])),
+    ] {
+      for root in [fixture::ROOT, fixture::HYBRID_ROOT] {
+        assert_eq!(
+          parse(key.clone()).verify(&[root]),
+          Err(VerifyError::Signature)
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn one_form_never_verifies_as_the_other() {
+    let [p, sp, i1, spq] = hybrid_parts();
+    let roots = [[fixture::ROOT], [fixture::HYBRID_ROOT]];
+    // The post-quantum signature left out: the Ed25519 signature was
+    // made over `P || I2 || F`, not over `P || I2`.
+    let stripped =
+      SupporterKey::parse(fixture::APP, &format!("{p}.{sp}.{i1}"))
+        .unwrap();
+    for roots in roots {
+      assert_eq!(
+        stripped.verify(&roots),
+        Err(VerifyError::Signature)
+      );
+    }
+    // A post-quantum signature added to a key signed without one.
+    let added = format!("{}.{spq}", fixture::KEY);
+    let added = SupporterKey::parse(fixture::APP, &added).unwrap();
+    for roots in roots {
+      assert_eq!(added.verify(&roots), Err(VerifyError::Signature));
+    }
+  }
+
+  #[test]
+  fn the_format_version_goes_with_the_form() {
+    // Signed by the root, in each form, with the version of the
+    // other form and with one nobody knows.
+    for version in [2, 3] {
+      let key = classical_key(&payload_with_version(version));
+      assert_eq!(
+        SupporterKey::parse(fixture::APP, &key)
+          .unwrap()
+          .verify(&[fixture::ROOT]),
+        Err(VerifyError::Version {
+          version: version.into(),
+          expected: 1
+        })
+      );
+    }
+    for version in [1, 3] {
+      let key = issue_key(
+        &fixture::ROOT_SEED,
+        &payload_with_version(version),
+        &instance_seed(),
+      )
+      .unwrap();
+      for root in [fixture::ROOT, fixture::HYBRID_ROOT] {
+        assert_eq!(
+          SupporterKey::parse(fixture::APP, &key)
+            .unwrap()
+            .verify(&[root]),
+          Err(VerifyError::Version {
+            version: version.into(),
+            expected: 2
+          })
+        );
+      }
+    }
+    assert_eq!(
+      VerifyError::Version {
+        version: 2,
+        expected: 1
+      }
+      .to_string(),
+      "The key has the format version 2, a key without a post-quantum signature has 1"
+    );
+    assert_eq!(
+      VerifyError::Version {
+        version: 1,
+        expected: 2
+      }
+      .to_string(),
+      "The key has the format version 1, a key with a post-quantum signature has 2"
+    );
+  }
+
+  #[test]
+  fn a_hybrid_key_answers_with_both_signatures() {
+    let key = hybrid_key();
+    let response = key.respond(&nonce()).unwrap();
+    let fixture = fixture::hybrid_response();
+    assert_eq!(response.payload, fixture.payload);
+    assert_eq!(response.payload_sig, fixture.payload_sig);
+    assert_eq!(
+      response.instance_public_key,
+      fixture.instance_public_key
+    );
+    assert_eq!(response.nonce_sig, fixture::HYBRID_NONCE_SIG);
+    assert_eq!(
+      response.payload_sig_post_quantum,
+      fixture.payload_sig_post_quantum
+    );
+    assert_eq!(
+      response.instance_public_key_post_quantum,
+      fixture.instance_public_key_post_quantum
+    );
+
+    // The ML-DSA-65 signature of the nonce is another every time,
+    // and each verifies, the fixture's too.
+    let again = key.respond(&nonce()).unwrap();
+    assert_ne!(
+      response.nonce_sig_post_quantum,
+      again.nonce_sig_post_quantum
+    );
+    assert_eq!(response.nonce_sig, again.nonce_sig);
+    let instance = PqPublicKey::from_raw_bytes(
+      key.instance_public_key_post_quantum().unwrap(),
+    )
+    .unwrap();
+    let message =
+      nonce_message(fixture::APP, &nonce(), key.payload());
+    for answer in [&response, &again, &fixture] {
+      let sig = BASE64URL_NOPAD
+        .decode(
+          answer.nonce_sig_post_quantum.as_ref().unwrap().as_bytes(),
+        )
+        .unwrap();
+      assert_eq!(sig.len(), 3309);
+      instance.verify(&message, &sig).unwrap();
+      // For this nonce alone.
+      let other =
+        nonce_message(fixture::APP, &[2; 32], key.payload());
+      assert!(instance.verify(&other, &sig).is_err());
+    }
+
+    // The payload differs from the key without a post-quantum
+    // signature, so the Ed25519 signature of the nonce does too.
+    assert_ne!(response.nonce_sig, fixture::NONCE_SIG);
+    // That key answers as before, without the three fields.
+    let classical = self::key().respond(&nonce()).unwrap();
+    assert_eq!(classical, fixture::response());
+    assert_eq!(classical.payload_sig_post_quantum, None);
+    assert_eq!(classical.instance_public_key_post_quantum, None);
+    assert_eq!(classical.nonce_sig_post_quantum, None);
+  }
+
+  #[test]
+  fn an_answer_is_compared_with_the_hybrid_fixture() {
+    let key = hybrid_key();
+    // The fixture's own answer, and what the key answers now: two
+    // ML-DSA-65 signatures of the nonce, both the answer.
+    assert!(fixture::is_hybrid_response(&fixture::hybrid_response()));
+    let response = key.respond(&nonce()).unwrap();
+    assert_ne!(response, fixture::hybrid_response());
+    assert!(fixture::is_hybrid_response(&response));
+
+    // Not the answer: for another nonce, of the key without a
+    // post-quantum signature, with a field changed or left out.
+    let other = key.respond(&[2; 32]).unwrap();
+    assert!(!fixture::is_hybrid_response(&other));
+    // The ML-DSA-65 signature of the other nonce alone.
+    assert!(!fixture::is_hybrid_response(
+      &crate::SignedSupporterKey {
+        nonce_sig_post_quantum: other.nonce_sig_post_quantum.clone(),
+        ..response.clone()
+      }
+    ));
+    assert!(!fixture::is_hybrid_response(&fixture::response()));
+    let flip = |text: &str| {
+      let mut flipped = text.to_string();
+      let first = if text.starts_with('A') { "B" } else { "A" };
+      flipped.replace_range(..1, first);
+      flipped
+    };
+    for changed in [
+      crate::SignedSupporterKey {
+        payload: fixture::PAYLOAD.into(),
+        ..response.clone()
+      },
+      crate::SignedSupporterKey {
+        payload_sig: flip(&response.payload_sig),
+        ..response.clone()
+      },
+      crate::SignedSupporterKey {
+        instance_public_key: flip(&response.instance_public_key),
+        ..response.clone()
+      },
+      crate::SignedSupporterKey {
+        nonce_sig: fixture::NONCE_SIG.into(),
+        ..response.clone()
+      },
+      crate::SignedSupporterKey {
+        payload_sig_post_quantum: response
+          .payload_sig_post_quantum
+          .as_deref()
+          .map(flip),
+        ..response.clone()
+      },
+      crate::SignedSupporterKey {
+        instance_public_key_post_quantum: None,
+        ..response.clone()
+      },
+      crate::SignedSupporterKey {
+        nonce_sig_post_quantum: response
+          .nonce_sig_post_quantum
+          .as_deref()
+          .map(flip),
+        ..response.clone()
+      },
+      crate::SignedSupporterKey {
+        nonce_sig_post_quantum: None,
+        ..response.clone()
+      },
+      crate::SignedSupporterKey {
+        nonce_sig_post_quantum: Some("not base64url".into()),
+        ..response.clone()
+      },
+      crate::SignedSupporterKey {
+        nonce_sig_post_quantum: Some(String::new()),
+        ..response.clone()
+      },
+    ] {
+      assert!(!fixture::is_hybrid_response(&changed), "{changed:?}");
+    }
+  }
+
+  #[test]
+  fn the_hybrid_response_json_shape_is_pinned() {
+    // The typescript package reads these names.
+    let json =
+      serde_json::to_value(fixture::hybrid_response()).unwrap();
+    assert_eq!(
+      json,
+      serde_json::json!({
+        "payload": fixture::HYBRID_PAYLOAD,
+        "payload_sig": fixture::HYBRID_PAYLOAD_SIG,
+        "instance_public_key": fixture::INSTANCE_PUBLIC_KEY,
+        "nonce_sig": fixture::HYBRID_NONCE_SIG,
+        "payload_sig_post_quantum":
+          fixture::HYBRID_PAYLOAD_SIG_POST_QUANTUM,
+        "instance_public_key_post_quantum":
+          fixture::INSTANCE_PUBLIC_KEY_POST_QUANTUM,
+        "nonce_sig_post_quantum":
+          fixture::HYBRID_NONCE_SIG_POST_QUANTUM,
+      })
+    );
+    // And back, also from an answer without the three fields.
+    let back: crate::SignedSupporterKey =
+      serde_json::from_value(json).unwrap();
+    assert_eq!(back, fixture::hybrid_response());
+    let back: crate::SignedSupporterKey = serde_json::from_value(
+      serde_json::to_value(fixture::response()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(back, fixture::response());
+  }
+
+  #[test]
+  fn root_keys_are_given_with_or_without_their_post_quantum_key() {
+    // The test root both ways: one id.
+    assert_eq!(
+      hybrid_root_key_of_seed(&fixture::ROOT_SEED).unwrap(),
+      fixture::HYBRID_ROOT
+    );
+    assert_eq!(fixture::HYBRID_ROOT.len(), 60 + 1 + 2632);
+    assert_eq!(
+      root_key_id(fixture::HYBRID_ROOT).unwrap(),
+      fixture::ROOT_KEY_ID
+    );
+    assert_eq!(
+      root_key_bytes(fixture::HYBRID_ROOT).unwrap(),
+      root_key_bytes(fixture::ROOT).unwrap()
+    );
+    assert_eq!(root_key_post_quantum(fixture::ROOT).unwrap(), None);
+    let (ed25519, post_quantum) =
+      fixture::HYBRID_ROOT.split_once('.').unwrap();
+    assert_eq!(ed25519, fixture::ROOT);
+    assert_eq!(
+      root_key_post_quantum(fixture::HYBRID_ROOT)
+        .unwrap()
+        .as_deref(),
+      Some(post_quantum)
+    );
+    // Whitespace around the entry is ignored, inside it is not.
+    assert_eq!(
+      root_key_id(&format!(" {}\n", fixture::HYBRID_ROOT)).unwrap(),
+      fixture::ROOT_KEY_ID
+    );
+    assert_eq!(
+      root_key_id(&format!("{ed25519} .{post_quantum}")),
+      Err(RootKeyError::Base64)
+    );
+    assert_eq!(
+      root_key_id(&format!("{ed25519}. {post_quantum}")),
+      Err(RootKeyError::PostQuantumBase64)
+    );
+
+    // What is behind the `.` has to be an ML-DSA-65 public key.
+    for (post_quantum, error) in [
+      ("", RootKeyError::PostQuantumSpki),
+      ("AAAA", RootKeyError::PostQuantumSpki),
+      ("not base64", RootKeyError::PostQuantumBase64),
+      // The Ed25519 key again.
+      (ed25519, RootKeyError::PostQuantumSpki),
+      // Two keys behind it.
+      (
+        &format!("{post_quantum}.{post_quantum}"),
+        RootKeyError::PostQuantumBase64,
+      ),
+      // A byte short.
+      (&post_quantum[..2628], RootKeyError::PostQuantumSpki),
+    ] {
+      let entry = format!("{ed25519}.{post_quantum}");
+      assert_eq!(root_key_id(&entry), Err(error.clone()), "{entry}");
+      assert_eq!(root_key_bytes(&entry), Err(error.clone()));
+      assert_eq!(root_key_post_quantum(&entry), Err(error.clone()));
+      // No key at all: nothing verifies under it, and the reason
+      // names the entry of the build.
+      assert_eq!(
+        hybrid_key().verify(&[&entry]),
+        Err(VerifyError::RootKey { position: 1, error })
+      );
+    }
+    // The Ed25519 key is checked first.
+    assert_eq!(
+      root_key_id(&format!("not a key.{post_quantum}")),
+      Err(RootKeyError::Base64)
+    );
+    assert_eq!(
+      root_key_id(&format!("{post_quantum}.{ed25519}")),
+      Err(RootKeyError::Spki)
+    );
+    // The ML-DSA-44 and ML-DSA-87 headers are not the one of
+    // ML-DSA-65: the algorithm is the last byte of the oid.
+    let der = BASE64.decode(post_quantum.as_bytes()).unwrap();
+    assert_eq!(der[16], 0x12);
+    for oid in [0x11, 0x13] {
+      let mut der = der.clone();
+      der[16] = oid;
+      assert_eq!(
+        root_key_id(&format!("{ed25519}.{}", BASE64.encode(&der))),
+        Err(RootKeyError::PostQuantumSpki)
+      );
+    }
+  }
+
+  /// The root keys are read as a whole: an entry which is no root
+  /// key fails every key. It may be the one which gives a root with
+  /// its ML-DSA-65 key, mistyped: passed over, the root given as its
+  /// Ed25519 key alone next to it would take keys signed with
+  /// Ed25519 alone.
+  #[test]
+  fn an_entry_which_is_no_root_key_refuses_every_key() {
+    let classical = key();
+    let hybrid = hybrid_key();
+    let (ed25519, post_quantum) =
+      fixture::HYBRID_ROOT.split_once('.').unwrap();
+    let pem = format!(
+      "-----BEGIN PUBLIC KEY-----\n{ed25519}\n-----END PUBLIC KEY-----.{post_quantum}"
+    );
+    // The entry of the test root with its ML-DSA-65 key, each
+    // mistyped another way.
+    let mistyped = [
+      // The second half: cut short, not base64, missing.
+      (format!("{ed25519}.AAAA"), RootKeyError::PostQuantumSpki),
+      (
+        format!("{ed25519}.{}", &post_quantum[..2628]),
+        RootKeyError::PostQuantumSpki,
+      ),
+      (
+        format!("{ed25519}.not base64"),
+        RootKeyError::PostQuantumBase64,
+      ),
+      (
+        format!("{ed25519}. {post_quantum}"),
+        RootKeyError::PostQuantumBase64,
+      ),
+      (format!("{ed25519}."), RootKeyError::PostQuantumSpki),
+      // The separator.
+      (format!("{ed25519} .{post_quantum}"), RootKeyError::Base64),
+      (format!("{ed25519}\n.{post_quantum}"), RootKeyError::Base64),
+      (format!("{ed25519},{post_quantum}"), RootKeyError::Base64),
+      (format!("{ed25519}:{post_quantum}"), RootKeyError::Base64),
+      (format!("{ed25519}{post_quantum}"), RootKeyError::Spki),
+      // The first half.
+      (
+        format!("{}.{post_quantum}", ed25519.trim_end_matches('=')),
+        RootKeyError::Base64,
+      ),
+      (format!("AAAA.{post_quantum}"), RootKeyError::Spki),
+      (pem, RootKeyError::Base64),
+      (format!("{post_quantum}.{ed25519}"), RootKeyError::Spki),
+    ];
+    for (entry, error) in &mistyped {
+      assert_eq!(root_key_id(entry).as_ref(), Err(error), "{entry}");
+      // Alone, and next to the root given as its Ed25519 key alone
+      // or with its ML-DSA-65 key, wherever it stands: no key
+      // verifies, whichever signatures it has.
+      for (roots, position) in [
+        (vec![entry.as_str()], 1),
+        (vec![fixture::ROOT, entry.as_str()], 2),
+        (vec![entry.as_str(), fixture::ROOT], 1),
+        (vec![fixture::ROOT, fixture::ROOT, entry.as_str()], 3),
+        (vec![fixture::HYBRID_ROOT, entry.as_str()], 2),
+        (vec![entry.as_str(), fixture::HYBRID_ROOT], 1),
+      ] {
+        for key in [&classical, &hybrid] {
+          assert_eq!(
+            key.verify(&roots),
+            Err(VerifyError::RootKey {
+              position,
+              error: error.clone()
+            }),
+            "{roots:?}"
+          );
+        }
+      }
+    }
+    // The first such entry gives the reason.
+    assert_eq!(
+      classical.verify(&[
+        fixture::ROOT,
+        &mistyped[2].0,
+        &mistyped[0].0
+      ]),
+      Err(VerifyError::RootKey {
+        position: 2,
+        error: RootKeyError::PostQuantumBase64
+      })
+    );
+    assert_eq!(
+      classical
+        .verify(&[fixture::ROOT, &mistyped[0].0])
+        .unwrap_err()
+        .to_string(),
+      "The root key at position 2 of this build is not valid | The post-quantum key of the root key is not the SPKI DER of an ML-DSA-65 key"
+    );
+
+    // Also the entry of another root: nothing says which root an
+    // entry which is no key was meant to be.
+    let other = hybrid_root_key_of_seed(&[9; 32]).unwrap();
+    let (other_ed25519, _) = other.split_once('.').unwrap();
+    let other_no_key = format!("{other_ed25519}.AAAA");
+    for key in [&classical, &hybrid] {
+      assert_eq!(
+        key.verify(&[fixture::HYBRID_ROOT, &other_no_key]),
+        Err(VerifyError::RootKey {
+          position: 2,
+          error: RootKeyError::PostQuantumSpki
+        })
+      );
+    }
+    // Every entry a root key: as before.
+    classical.verify(&[&other, fixture::ROOT]).unwrap();
+    hybrid.verify(&[fixture::HYBRID_ROOT, &other]).unwrap();
+  }
+
+  /// An ML-DSA-65 public key is any 1952 bytes to FIPS 204, also
+  /// ones under which anyone signs. As the post-quantum key of a
+  /// root, those are refused.
+  #[test]
+  fn a_post_quantum_root_key_anyone_signs_under_is_refused() {
+    use mogh_pki::pq::PqPublicKey;
+
+    let (ed25519, post_quantum) =
+      fixture::HYBRID_ROOT.split_once('.').unwrap();
+    let real = BASE64.decode(post_quantum.as_bytes()).unwrap();
+    // The header of the algorithm, then the key: `rho`, 32 bytes,
+    // and `t1`.
+    let (header, real) = real.split_at(real.len() - 1952);
+    let entry = |raw: &[u8]| {
+      format!("{ed25519}.{}", BASE64.encode(&[header, raw].concat()))
+    };
+    let weak = RootKeyError::PostQuantumWeak;
+    assert_eq!(
+      root_key_id(&entry(real)).unwrap(),
+      fixture::ROOT_KEY_ID
+    );
+
+    // The placeholders: zeros, ones, zeros behind a real `rho`, and
+    // 512 in every coefficient of `t1` (`00 02 08 20 80`, 4 of them).
+    let mut zero_t1 = real.to_vec();
+    zero_t1[32..].fill(0);
+    let mut all_512 = real.to_vec();
+    for bytes in all_512[32..].as_chunks_mut::<5>().0 {
+      *bytes = [0x00, 0x02, 0x08, 0x20, 0x80];
+    }
+    for raw in [vec![0; 1952], vec![0xff; 1952], zero_t1, all_512] {
+      let entry = entry(&raw);
+      assert_eq!(root_key_id(&entry), Err(weak.clone()));
+      assert_eq!(root_key_post_quantum(&entry), Err(weak.clone()));
+      assert_eq!(root_key_bytes(&entry), Err(weak.clone()));
+      assert_eq!(
+        check_root_keys(&[&entry]),
+        Err(RootKeysError::Key {
+          position: 1,
+          error: weak.clone()
+        })
+      );
+      // No key verifies under it: not the one the root signed, and
+      // not next to the root given as its Ed25519 key alone.
+      for roots in [vec![entry.as_str()], vec![fixture::ROOT, &entry]]
+      {
+        for supporter_key in [key(), hybrid_key()] {
+          assert_eq!(
+            supporter_key.verify(&roots),
+            Err(VerifyError::RootKey {
+              position: roots.len(),
+              error: weak.clone()
+            })
+          );
+        }
+      }
+      // mogh_pki takes the bytes as FIPS 204 does: this check is
+      // the one of a root key.
+      PqPublicKey::from_raw_bytes(&raw).unwrap();
+    }
+    assert_eq!(
+      weak.to_string(),
+      "The post-quantum key of the root key is no generated ML-DSA-65 key: anyone signs under it"
+    );
+
+    // `rho` is not looked at: zeroed, the key is still one.
+    let mut zero_rho = real.to_vec();
+    zero_rho[..32].fill(0);
+    assert_eq!(
+      root_key_id(&entry(&zero_rho)).unwrap(),
+      fixture::ROOT_KEY_ID
+    );
+    // A part of `t1` zeroed: refused once more than half of its
+    // 1536 coefficients are near 0, 512 or 1024 (the shared vectors
+    // have the exact count). 600 bytes are 480 coefficients, 1200
+    // are 960, and one in 8 of the others is there too.
+    let mut partly = real.to_vec();
+    partly[32..32 + 600].fill(0);
+    assert_eq!(
+      root_key_id(&entry(&partly)).unwrap(),
+      fixture::ROOT_KEY_ID
+    );
+    partly[32..32 + 1200].fill(0);
+    assert_eq!(root_key_id(&entry(&partly)), Err(weak));
+  }
+
+  #[test]
+  fn an_apps_hybrid_root_keys_are_checked() {
+    let one = hybrid_root_key_of_seed(&[9; 32]).unwrap();
+    let two = hybrid_root_key_of_seed(&[10; 32]).unwrap();
+    let (one_ed25519, _) = one.split_once('.').unwrap();
+    let ids = check_root_keys(&[&one, &two]).unwrap();
+    assert_eq!(
+      ids,
+      [root_key_id(&one).unwrap(), root_key_id(&two).unwrap()]
+    );
+    assert_eq!(ids[0], root_key_id(one_ed25519).unwrap());
+    // A root key is listed one way.
+    assert_eq!(
+      check_root_keys(&[&one, one_ed25519]),
+      Err(RootKeysError::Duplicate(ids[0].clone()))
+    );
+    assert_eq!(
+      check_root_keys(&[one_ed25519, &one]),
+      Err(RootKeysError::Duplicate(ids[0].clone()))
+    );
+    // The test root is refused given either way.
+    assert_eq!(
+      check_root_keys(&[&one, fixture::HYBRID_ROOT]),
+      Err(RootKeysError::Fixture(fixture::ROOT_KEY_ID.into()))
+    );
+    assert_eq!(
+      check_root_keys(&[&format!("{one_ed25519}.AAAA")]),
+      Err(RootKeysError::Key {
+        position: 1,
+        error: RootKeyError::PostQuantumSpki
+      })
+    );
+    // The ML-DSA-65 key of the test root is as public as its Ed25519
+    // key: behind another root's Ed25519 key it is refused too.
+    let (_, fixture_post_quantum) =
+      fixture::HYBRID_ROOT.split_once('.').unwrap();
+    let spliced = format!("{one_ed25519}.{fixture_post_quantum}");
+    assert_eq!(root_key_id(&spliced).unwrap(), ids[0]);
+    assert_eq!(
+      check_root_keys(&[&two, &spliced]),
+      Err(RootKeysError::FixturePostQuantum(ids[0].clone()))
+    );
+    assert_eq!(
+      check_root_keys(&[&spliced]).unwrap_err().to_string(),
+      format!(
+        "The post-quantum key of the root key {} is the one of the test root of the fixture, which is public: a release never trusts it",
+        ids[0]
+      )
+    );
+    // What the server logs of a list: each root once, by what
+    // verifies under it, and nothing while an entry is no key.
+    use crate::root::root_keys_in_use;
+    assert_eq!(
+      root_keys_in_use(&[&one, fixture::ROOT, &two]).unwrap(),
+      [
+        format!("{} (Ed25519 and ML-DSA-65)", ids[0]),
+        format!("{} (Ed25519)", fixture::ROOT_KEY_ID),
+        format!("{} (Ed25519 and ML-DSA-65)", ids[1]),
+      ]
+    );
+    for roots in [
+      [fixture::ROOT, fixture::HYBRID_ROOT],
+      [fixture::HYBRID_ROOT, fixture::ROOT],
+    ] {
+      assert_eq!(
+        root_keys_in_use(&roots).unwrap(),
+        [format!("{} (Ed25519 and ML-DSA-65)", fixture::ROOT_KEY_ID)]
+      );
+    }
+    assert!(root_keys_in_use(&[]).unwrap().is_empty());
+    assert_eq!(
+      root_keys_in_use(&[fixture::ROOT, "not a key", ""]),
+      Err((2, RootKeyError::Base64))
+    );
+    assert_eq!(
+      RootKeyError::PostQuantumSpki.to_string(),
+      "The post-quantum key of the root key is not the SPKI DER of an ML-DSA-65 key"
+    );
+    assert_eq!(
+      RootKeyError::PostQuantumBase64.to_string(),
+      "The post-quantum key of the root key is not base64"
+    );
+  }
+
+  #[test]
+  fn keys_with_a_post_quantum_signature_are_minted_and_issued() {
+    let minted = fixture::mint_hybrid(
+      "cicada",
+      "Ada Lovelace",
+      Tier::Individual,
+    );
+    assert_eq!(minted.split('.').count(), 4);
+    let key = SupporterKey::parse("cicada", &minted).unwrap();
+    for root in [fixture::ROOT, fixture::HYBRID_ROOT] {
+      let payload = key.verify(&[root]).unwrap();
+      assert_eq!(payload.version, HYBRID_FORMAT_VERSION);
+      assert_eq!(payload.app, "cicada");
+      assert_eq!(payload.name, "Ada Lovelace");
+      assert_eq!(payload.tier, Tier::Individual);
+    }
+    // The same supporter, id and instance key as the key minted
+    // without the signature.
+    let classical = SupporterKey::parse(
+      "cicada",
+      &fixture::mint("cicada", "Ada Lovelace", Tier::Individual),
+    )
+    .unwrap();
+    assert_eq!(
+      key.instance_public_key(),
+      classical.instance_public_key()
+    );
+    assert_eq!(
+      key.decode_payload().unwrap().id,
+      classical.decode_payload().unwrap().id
+    );
+    // The signature is randomized: another string, the same key.
+    let again = fixture::mint_hybrid(
+      "cicada",
+      "Ada Lovelace",
+      Tier::Individual,
+    );
+    assert_ne!(minted, again);
+    assert_eq!(
+      minted.rsplitn(2, '.').last(),
+      again.rsplitn(2, '.').last()
+    );
+    SupporterKey::parse("cicada", &again)
+      .unwrap()
+      .verify(&[fixture::HYBRID_ROOT])
+      .unwrap();
+    // It answers a nonce with both signatures.
+    let answer = key.respond(&nonce()).unwrap();
+    assert_eq!(answer.nonce_sig.len(), 86);
+    assert_eq!(answer.nonce_sig_post_quantum.unwrap().len(), 4412);
+    assert_eq!(answer.payload_sig_post_quantum.unwrap().len(), 4412);
+    assert_eq!(
+      answer.instance_public_key_post_quantum.unwrap().len(),
+      2603
+    );
+
+    // Issued under another root: for that root alone.
+    let root = hybrid_root_key_of_seed(&[9; 32]).unwrap();
+    let mut payload = payload_with_version(2);
+    // `61 6b 48` the key `k` and its 8 bytes: the id of that root.
+    let at = payload.windows(3).position(|w| w == [0x61, 0x6b, 0x48]);
+    let at = at.unwrap() + 3;
+    payload[at..at + 8].copy_from_slice(
+      &HEXLOWER
+        .decode(root_key_id(&root).unwrap().as_bytes())
+        .unwrap(),
+    );
+    let issued = issue_key(&[9; 32], &payload, &[3; 32]).unwrap();
+    let issued = SupporterKey::parse(fixture::APP, &issued).unwrap();
+    assert_eq!(issued.verify(&[&root]).unwrap().name, fixture::NAME);
+    assert!(matches!(
+      issued.verify(&[fixture::HYBRID_ROOT]),
+      Err(VerifyError::UnknownRoot(_))
+    ));
+  }
+
+  #[test]
+  fn the_debug_of_a_hybrid_key_is_redacted() {
+    let [_, _, i1, _] = hybrid_parts();
+    let debug = format!("{:?}", hybrid_key());
+    assert!(
+      debug.contains("post_quantum_signature: true"),
+      "{debug}"
+    );
+    assert!(!debug.contains(i1), "{debug}");
+    assert!(
+      !debug.contains(&HEXLOWER.encode(&instance_seed())),
+      "{debug}"
+    );
+    assert!(
+      format!("{:?}", key())
+        .contains("post_quantum_signature: false")
+    );
+    // A fourth part which is no signature: the error names the
+    // part, never the key.
+    let error = SupporterKey::parse(
+      fixture::APP,
+      &format!("{}.AAAA", fixture::KEY),
+    )
+    .unwrap_err();
+    assert_eq!(
+      error,
+      ParseError::Length {
+        part: "post-quantum root signature",
+        expected: 3309,
+        got: 3
+      }
+    );
+    assert!(!error.to_string().contains(i1));
   }
 }

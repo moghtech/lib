@@ -51,7 +51,12 @@ let app = Router::new()
 
 ```text
 key = base64url(P) "." base64url(SP) "." base64url(I1)
+key = base64url(P) "." base64url(SP) "." base64url(I1) "." base64url(SPq)
 ```
+
+The second form is a key with a post-quantum signature (see
+Post-quantum signatures below): about 4.7 KB of text, where the first
+is under 300 characters.
 
 base64url without padding everywhere, whitespace anywhere (the key
 is long, and wrapped in config files and emails) is removed
@@ -59,7 +64,9 @@ is long, and wrapped in config files and emails) is removed
 
 - `P`: the payload, a CBOR map. Kept as decoded, these bytes are what
   the root key signed. At most 4 KiB.
-- `SP`: the root key's Ed25519 signature over `P || I2`, 64 bytes.
+- `SP`: the root key's Ed25519 signature over the root message
+  (`root_message`), 64 bytes: `P || I2`, and for a key with a
+  post-quantum signature `P || I2 || F`.
 - `I1`: the Ed25519 seed of the key's instance key pair, 32 bytes,
   from which `I2`, the instance public key, is derived. The only
   secret in the key. Parsed, it is kept in `SupporterKey`, whose
@@ -71,8 +78,11 @@ is long, and wrapped in config files and emails) is removed
   `SetSupporterKey` is wiped once handled and left out of its
   `Debug`, but the body of the request it arrived in is read like
   any request body: that copy isn't wiped.
+- `SPq`: the root key's ML-DSA-65 signature (FIPS 204) over the same
+  root message, 3309 bytes.
 
-The payload (`Payload`): `v` the format version (1), `k` the id of
+The payload (`Payload`): `v` the format version (1, and 2 for a key
+with a post-quantum signature), `k` the id of
 the root key which signed it, `i` the key's id (a UUID, what the
 revocation list names), `a` the app (`komodo`, `cicada`), `n` the
 name on the badge, `t` the tier (`individual`, `organization`,
@@ -86,9 +96,70 @@ and checks are the same, to the error message: both run the vectors
 of `../test_vectors.json` (a case goes there, not to one side).
 
 `SupporterKey::parse` parses a key, `SupporterKey::respond` answers a
-nonce, `SupporterKey::verify` checks the root signature, the format
+nonce, `SupporterKey::verify` checks the root signature (both of
+them under a root key given with its ML-DSA-65 key), the format
 version and the app under given root keys. The api below is built on
 them.
+
+## Post-quantum signatures
+
+A quantum computer finds the private key of an Ed25519 public key,
+and the root public keys are public: they sit in the source of each
+app. Whoever has one signs a supporter key for any name, and a
+release verifies keys under the roots it shipped with for as long as
+it runs. So a root key can sign every supporter key a second time,
+with an ML-DSA-65 key (FIPS 204), which no known quantum algorithm
+breaks, and an app can require it.
+
+A key with a post-quantum signature has four parts and the format
+version 2:
+
+- The instance key has an ML-DSA-65 key too, `I2q` (1952 bytes),
+  derived from `I1` the way mogh_pki derives the ML-DSA-65 key of a
+  signing key: HKDF-SHA256 with `I1` as the key, no salt and the info
+  `mogh_pki ML-DSA-65 seed v1` gives the 32 byte seed of FIPS 204's
+  key generation. The key as text does not grow for it, and `I1`
+  stays the only secret: a quantum computer finds the Ed25519 private
+  scalar of `I2`, never `I1`, so never the ML-DSA-65 key.
+- The root signs `P || I2 || F` with both of its keys, `F` being the
+  SHA-256 of the SPKI DER of `I2q` (`post_quantum_fingerprint`, the
+  fingerprint mogh_pki shows for a key): `SP` with Ed25519, `SPq`
+  with ML-DSA-65 (pure, empty context). One form never verifies as
+  the other: the messages differ, and so does `v`.
+
+How an app gives a root key decides which signatures a key needs
+(`SupporterKey::verify`), never the key:
+
+| The root key is given | A key without `SPq` | A key with `SPq` |
+| --- | --- | --- |
+| as its Ed25519 key alone | verifies by `SP` | verifies by `SP`: this build does not know the root's ML-DSA-65 key |
+| with its ML-DSA-65 key | refused: "The key has no post-quantum signature, which the root key ... requires here" | verifies by `SP` and `SPq` |
+
+So a key with a post-quantum signature works on every release built
+with this version of the crate or a later one which trusts its root,
+however the release gives the root key (earlier versions read the
+three part key only), and a release which gives a root key with its
+ML-DSA-65 key takes nothing signed with Ed25519 alone under it. A
+root is given one way: there is no mode which takes both kinds of key
+under one root. The payload's `k` picks the root, so this is decided
+root by root: a release takes nothing a quantum computer could sign
+once every root key it lists is given with its ML-DSA-65 key.
+
+Both signatures have to verify, so a key is as hard to forge as the
+stronger of the two: the Ed25519 signature keeps what it gives today
+should ML-DSA-65 or its implementation fail. ML-DSA-65 is aws-lc's,
+through mogh_pki (`hybrid` feature).
+
+For whoever holds a root key: `hybrid_root_key_of_seed` is the entry
+of a root whose ML-DSA-65 key is derived from its Ed25519 seed as
+above, which keeps it as secret as the seed, for the same reason.
+Nothing needs it to be derived: an entry is any Ed25519 public key
+followed by any ML-DSA-65 public key. `issue_key` signs a payload
+under such a root and writes the key, the reference for the four
+parts. A root whose keys are kept elsewhere signs
+`root_message(payload, I2, Some(F))` with both. `../test_vectors.json`
+has a key issued in JavaScript (`issued_keys`, with `@noble`), which
+this crate verifies.
 
 ## The api
 
@@ -125,16 +196,30 @@ UTF-8("{app}-supporter-v1") || nonce || SHA-256(P)
 
 (`nonce_message`). The server only ever signs a fixed domain string,
 32 bytes it did not choose and a hash, so the request is no signing
-oracle. Signing is deterministic, the same nonce gets the same
-answer. The browser then verifies `SP` under the root key `k` names,
-`SN` under `I2` for the nonce it drew (a captured answer, or a proxy
-without `I1`, verifies for no other nonce), and that `a` is its app,
-`v` is 1, the build's release date is at most `c`, and `i` is not
+oracle. Ed25519 signing is deterministic, so for a key without a
+post-quantum signature the same nonce gets the same answer. The
+browser then verifies `SP` under the root key `k` names, `SN` under
+`I2` for the nonce it drew (a captured answer, or a proxy without
+`I1`, verifies for no other nonce), and that `a` is its app, `v` is
+the version of the key's form (1, and 2 for a key with a post-quantum
+signature), the build's release date is at most `c`, and `i` is not
 revoked.
+
+A key with a post-quantum signature answers with three fields more,
+`payload_sig_post_quantum` (`SPq`), `instance_public_key_post_quantum`
+(`I2q`) and `nonce_sig_post_quantum` (`SNq`, the ML-DSA-65 instance
+key's signature over the same nonce message): about 12 KB of JSON,
+where the answer of a key without one is about 400 bytes. A key
+without one answers with none of them. ML-DSA-65 signing is
+randomized, so `SNq` is another signature in every answer, and each
+verifies. Under a root key given with its ML-DSA-65 key the browser
+verifies `SPq` and `SNq` too.
 
 Both sides verify. The server verifies the key in use under the root
 keys the app hardcodes (`SupporterKey::verify`: the root signature,
-the format version, the app), and serves it only when it verifies:
+with the post-quantum one where the root key is given with its
+ML-DSA-65 key, the format version, the app), and serves it only when
+it verifies:
 nothing is signed with the instance key of another key, and such a key
 brands nothing. `SetSupporterKey` refuses a key which does not verify
 like one which does not parse, so only the key of the app's config, or
@@ -232,6 +317,36 @@ payloads it signed, is never declared: it is derived from the key,
 the hex of the first 8 bytes of the SHA-256 of the raw key
 (`root_key_id`).
 
+A root key which signs with ML-DSA-65 too is given with that key: the
+Ed25519 public key, a `.`, and the ML-DSA-65 public key in base64 SPKI
+DER (2632 characters starting `MIIHsj`), 2693 characters in all. Given
+this way the root takes only keys with a post-quantum signature (see
+Post-quantum signatures above). The id is the same either way, and
+`root_key_post_quantum` is the ML-DSA-65 key of an entry, if it has
+one. A root key is listed once, one way or the other.
+
+The list is read as a whole: while an entry is no root key (a key
+copied short, a space before the `.`, a placeholder), no supporter
+key verifies, with the position of the entry and the reason
+(`VerifyError::RootKey`). Passed over, such an entry would leave what
+the others say, which may be less than the app meant: next to an
+entry of the same root given as its Ed25519 key alone, keys signed
+with Ed25519 alone would verify.
+
+An ML-DSA-65 public key is any 1952 bytes to FIPS 204, also ones
+under which anyone signs: under a zeroed key, a signature made of
+public values alone verifies for every message. So the ML-DSA-65 key
+of a root is checked, as its Ed25519 key is for the points of small
+order. The key is `rho` and `t1`, 1536 coefficients of 10 bits. What
+a signature is verified against takes `t1 * 2^13` times the
+challenge, and where the coefficients of `t1` are all near 0 or 1023
+(0 and -1 once multiplied), or all near 512 (q/2), that product has
+the same high bits whatever the challenge: the signature needs no
+private key. A generated key has one coefficient in 8 within 32 of 0,
+512 or 1024; a key with more than half of them there is refused ("no
+generated ML-DSA-65 key"). `../test_vectors.json` has such keys with
+the signature anyone writes under them (`ml_dsa_65_weak_keys`).
+
 The root keys are app-specific, and this crate ships none: each app
 hardcodes the ones which sign its supporter keys, in two places.
 
@@ -243,16 +358,21 @@ hardcodes the ones which sign its supporter keys, in two places.
 
 Keep the two in step. `check_root_keys` checks a list in a unit test
 of the app: every entry is a key, listed once, and none is the test
-root of the fixture. It returns their ids. Komodo and Cicada also
-compare their two lists in a test of Core. Rotation adds an entry and
-removes the old one a few releases later; several may be trusted at
-once.
+root of the fixture or has its ML-DSA-65 key, which are public. It
+returns their ids. Komodo and Cicada also compare their two lists in
+a test of Core. Rotation adds an entry and removes the old one a few
+releases later; several may be trusted at once.
 
 A public key copied wrong is another key, or none: no supporter key
 verifies under it. So `server::init` logs the ids it derived from the
-hardcoded keys ("Supporter keys are verified under the root keys
-..."), to compare with the ids the platform published, and warns
-about an entry which is no key.
+hardcoded keys, each root once with what verifies under it
+("Supporter keys are verified under the root keys fe812c12f3ab4ce6
+(Ed25519 and ML-DSA-65)"), to compare with the ids the platform
+published. While an entry is no root key it warns instead, with the
+position and the reason: no supporter key verifies then. The id says
+nothing of the ML-DSA-65 key: one copied wrong is, unless it is
+refused as above, another key, under which no supporter key
+verifies.
 
 ## Fixture
 
@@ -269,8 +389,20 @@ root, for a test which needs another app, name or tier: the server
 serves a key only when it verifies, so the tests of `cicada` need a
 key for `cicada`, and trust the test root while under test.
 
+The same with post-quantum signatures: `fixture::HYBRID_ROOT` is the
+test root given with its ML-DSA-65 key, `fixture::HYBRID_KEY` the key
+for the same supporter with both signatures of the root, and
+`fixture::mint_hybrid(app, name, tier)` mints another. The ML-DSA-65
+signature of a nonce is another in every answer, so an answer is not
+compared with `fixture::hybrid_response()` whole:
+`fixture::is_hybrid_response(&answer)` compares the other fields and
+verifies that signature. A test trusts the test root one way: under
+`fixture::HYBRID_ROOT` only keys with a post-quantum signature verify,
+under `fixture::ROOT` both kinds do.
+
 The test root is no root key of an app, so the key shows a badge
-only where a test passes `fixture::ROOT` as a trusted root (the
-example app does, as a harness). Never do that in a release
-(`check_root_keys` refuses it): the key is public, and a build which
-trusted its root would show a badge for anyone who configured it.
+only where a test passes `fixture::ROOT` or `fixture::HYBRID_ROOT`
+as a trusted root (the example app does, as a harness: the latter).
+Never do that in a release (`check_root_keys` refuses both): the
+keys are public, and a build which trusted their root would show a
+badge for anyone who configured one.
