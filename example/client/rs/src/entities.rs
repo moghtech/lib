@@ -92,6 +92,11 @@ pub struct ApiKey {
   pub expires: I64,
   pub cidr_whitelist: Vec<String>,
   pub created_at: I64,
+  /// Signing keys: the fingerprint of the ML-DSA-65 key the key is
+  /// enrolled with, which its requests have to be signed with too.
+  /// None for a key which is not enrolled: it is with its first
+  /// request signed with both keys.
+  pub post_quantum: Option<String>,
 }
 
 /// A note of a user. The content is encrypted at rest.

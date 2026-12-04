@@ -2,6 +2,12 @@
 //! `/supporter`. The key in use is served signed for the browser's
 //! nonce, never itself, and admins set or remove it over the write
 //! api, which is used over the key of the config.
+//!
+//! The example trusts the test root with its ML-DSA-65 key
+//! (`fixture::HYBRID_ROOT`), as an app trusts a root key which signs
+//! with both: the key of these tests is the one with a post-quantum
+//! signature (`fixture::HYBRID_KEY`), and a key without one is
+//! refused.
 
 use example_client::{
   ClientAuth, ExampleClient,
@@ -33,7 +39,7 @@ use crate::common::*;
 /// characters, with a trailing newline.
 fn wrapped_key() -> String {
   let mut wrapped = String::new();
-  for (i, c) in fixture::KEY.chars().enumerate() {
+  for (i, c) in fixture::HYBRID_KEY.chars().enumerate() {
     if i > 0 && i % 64 == 0 {
       wrapped.push('\n');
     }
@@ -43,17 +49,27 @@ fn wrapped_key() -> String {
   wrapped
 }
 
+/// The four parts of the fixture key: the payload, the root's
+/// Ed25519 signature, the instance private key, and the root's
+/// ML-DSA-65 signature.
+fn key_parts() -> [&'static str; 4] {
+  let parts = fixture::HYBRID_KEY.split('.').collect::<Vec<_>>();
+  parts.try_into().expect("The fixture key has 4 parts")
+}
+
 /// The instance private key: the third part of the key, the only
 /// secret in it.
 fn instance_private_key() -> &'static str {
-  fixture::KEY.rsplit('.').next().unwrap()
+  key_parts()[2]
 }
 
 /// The fixture key with another instance key (32 bytes of `0x07`):
 /// it parses, but its root signature does not verify.
 fn other_instance_key() -> String {
-  let (rest, _) = fixture::KEY.rsplit_once('.').unwrap();
-  format!("{rest}.BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc")
+  let [payload, payload_sig, _, post_quantum_sig] = key_parts();
+  format!(
+    "{payload}.{payload_sig}.BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc.{post_quantum_sig}"
+  )
 }
 
 async fn spawn_with_key() -> TestApp {
@@ -75,6 +91,34 @@ async fn signed_key(
     .unwrap()
 }
 
+/// Asserts that `answer` is the answer of the fixture key for the
+/// fixture nonce: every field as the fixture pins it, but for the
+/// ML-DSA-65 signature of the nonce, which is another in every
+/// answer and is verified.
+#[track_caller]
+fn assert_fixture_answer(answer: Option<SignedSupporterKey>) {
+  let Some(answer) = answer else {
+    panic!("No supporter key was served");
+  };
+  assert_eq!(answer.payload, fixture::HYBRID_PAYLOAD);
+  assert_eq!(answer.nonce_sig, fixture::HYBRID_NONCE_SIG);
+  assert!(
+    fixture::is_hybrid_response(&answer),
+    "Not the answer of the fixture: {answer:?}"
+  );
+}
+
+/// An answer without what differs between two answers for the same
+/// nonce: the ML-DSA-65 signature of the nonce.
+fn comparable(
+  answer: Option<SignedSupporterKey>,
+) -> Option<SignedSupporterKey> {
+  answer.map(|answer| SignedSupporterKey {
+    nonce_sig_post_quantum: None,
+    ..answer
+  })
+}
+
 async fn info(client: &ExampleClient) -> SupporterKeyInfo {
   client.supporter_read(GetSupporterKeyInfo {}).await.unwrap()
 }
@@ -88,7 +132,8 @@ fn assert_acme(info: &SupporterKeyInfo) {
   assert_eq!(supporter.id, fixture::ID);
   assert_eq!(supporter.root_key_id, fixture::ROOT_KEY_ID);
   assert_eq!(supporter.app, "komodo");
-  assert_eq!(supporter.version, 1);
+  // The format version of a key with a post-quantum signature.
+  assert_eq!(supporter.version, 2);
 }
 
 #[tokio::test]
@@ -119,7 +164,7 @@ async fn without_a_key_the_response_is_null() {
   assert_eq!(status_of(res), StatusCode::FORBIDDEN);
   let res = user
     .supporter_write(SetSupporterKey {
-      key: fixture::KEY.into(),
+      key: fixture::HYBRID_KEY.into(),
     })
     .await;
   assert_eq!(status_of(res), StatusCode::FORBIDDEN);
@@ -138,10 +183,38 @@ async fn the_key_is_served_signed_for_the_nonce() {
   let app = spawn_with_key().await;
   let admin = app.sign_up("admin").await;
 
-  // Exactly the answer the fixture pins.
-  assert_eq!(signed_key(&admin).await, Some(fixture::response()));
+  // Exactly the answer the fixture pins: both signatures of the
+  // root, both instance public keys, and both signatures of the
+  // nonce.
+  let answer = signed_key(&admin).await;
+  assert_fixture_answer(answer.clone());
+  let answer = answer.unwrap();
+  assert_eq!(answer.payload_sig, fixture::HYBRID_PAYLOAD_SIG);
+  assert_eq!(
+    answer.instance_public_key,
+    fixture::INSTANCE_PUBLIC_KEY
+  );
+  assert_eq!(
+    answer.payload_sig_post_quantum.as_deref(),
+    Some(fixture::HYBRID_PAYLOAD_SIG_POST_QUANTUM)
+  );
+  assert_eq!(
+    answer.instance_public_key_post_quantum.as_deref(),
+    Some(fixture::INSTANCE_PUBLIC_KEY_POST_QUANTUM)
+  );
+  // The ML-DSA-65 signature of the nonce is another every time, the
+  // Ed25519 one the same.
+  let again = signed_key(&admin).await.unwrap();
+  assert_ne!(
+    again.nonce_sig_post_quantum,
+    answer.nonce_sig_post_quantum
+  );
+  assert_eq!(
+    comparable(Some(again)),
+    comparable(Some(answer.clone()))
+  );
 
-  // Another nonce, another signature over the same key.
+  // Another nonce, other signatures over the same key.
   let other = admin
     .supporter_read(GetSupporterKey {
       nonce: "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI".into(),
@@ -149,10 +222,24 @@ async fn the_key_is_served_signed_for_the_nonce() {
     .await
     .unwrap()
     .unwrap();
-  assert_eq!(other.payload, fixture::PAYLOAD);
-  assert_eq!(other.payload_sig, fixture::PAYLOAD_SIG);
+  assert_eq!(other.payload, fixture::HYBRID_PAYLOAD);
+  assert_eq!(other.payload_sig, fixture::HYBRID_PAYLOAD_SIG);
   assert_eq!(other.instance_public_key, fixture::INSTANCE_PUBLIC_KEY);
-  assert_ne!(other.nonce_sig, fixture::NONCE_SIG);
+  assert_ne!(other.nonce_sig, fixture::HYBRID_NONCE_SIG);
+  assert_eq!(
+    other.payload_sig_post_quantum,
+    answer.payload_sig_post_quantum
+  );
+  assert_eq!(
+    other.instance_public_key_post_quantum,
+    answer.instance_public_key_post_quantum
+  );
+  // Its ML-DSA-65 signature is for that nonce: in the answer for
+  // the fixture's it does not verify.
+  assert!(!fixture::is_hybrid_response(&SignedSupporterKey {
+    nonce_sig_post_quantum: other.nonce_sig_post_quantum.clone(),
+    ..answer.clone()
+  }));
 
   // What the management UI shows: never the key.
   let info = info(&admin).await;
@@ -187,17 +274,44 @@ async fn the_key_is_served_signed_for_the_nonce() {
     .await
     .unwrap();
   assert_eq!(res.status(), StatusCode::OK);
+  // As JSON: the three post-quantum fields next to the four of
+  // every answer.
+  let json = res.json::<serde_json::Value>().await.unwrap();
+  let mut fields = json
+    .as_object()
+    .unwrap()
+    .keys()
+    .cloned()
+    .collect::<Vec<_>>();
+  fields.sort();
   assert_eq!(
-    res.json::<SignedSupporterKey>().await.unwrap(),
-    fixture::response()
+    fields,
+    [
+      "instance_public_key",
+      "instance_public_key_post_quantum",
+      "nonce_sig",
+      "nonce_sig_post_quantum",
+      "payload",
+      "payload_sig",
+      "payload_sig_post_quantum",
+    ]
   );
+  assert_fixture_answer(Some(serde_json::from_value(json).unwrap()));
 
   // Logged at startup with what the badge shows, never the key.
   let logs = app.logs();
   assert!(
     logs.contains(
-      "Supporter key configured for Acme Corp (organization), covers releases up to 2027-09-30"
+      "Supporter key configured for Acme Corp (organization), covers releases up to 2027-09-30, post-quantum signature verified"
     ),
+    "{logs}"
+  );
+  // And the root keys of the build, with what each verifies.
+  assert!(
+    logs.contains(&format!(
+      "Supporter keys are verified under the root keys {} (Ed25519 and ML-DSA-65)",
+      fixture::ROOT_KEY_ID
+    )),
     "{logs}"
   );
   let secret = instance_private_key();
@@ -241,7 +355,7 @@ async fn the_nonce_must_be_32_bytes() {
 #[tokio::test]
 async fn the_key_comes_from_the_environment_or_a_file() {
   // The environment, with spaces in the key.
-  let spaced = fixture::KEY.replace('.', " . ");
+  let spaced = fixture::HYBRID_KEY.replace('.', " . ");
   let app = TestApp::spawn_with(TestAppOptions {
     env: vec![(
       "EXAMPLE_SUPPORTER_KEY".into(),
@@ -251,7 +365,7 @@ async fn the_key_comes_from_the_environment_or_a_file() {
   })
   .await;
   let admin = app.sign_up("admin").await;
-  assert_eq!(signed_key(&admin).await, Some(fixture::response()));
+  assert_fixture_answer(signed_key(&admin).await);
 
   // A file, like a docker secret.
   let dir = tempfile::tempdir().unwrap();
@@ -266,16 +380,17 @@ async fn the_key_comes_from_the_environment_or_a_file() {
   })
   .await;
   let admin = app.sign_up("admin").await;
-  assert_eq!(signed_key(&admin).await, Some(fixture::response()));
+  assert_fixture_answer(signed_key(&admin).await);
 }
 
 #[tokio::test]
 async fn an_invalid_config_key_is_ignored_and_logged() {
-  let (payload, rest) = fixture::KEY.split_once('.').unwrap();
-  let (payload_sig, _) = rest.split_once('.').unwrap();
+  let [payload, payload_sig, instance_key, post_quantum_sig] =
+    key_parts();
+  let (_, rest) = fixture::HYBRID_KEY.split_once('.').unwrap();
   for (key, reason) in [
     ("not.a.key", "base64url"),
-    (fixture::KEY.rsplit_once('.').unwrap().0, "2 parts"),
+    (&format!("{payload}.{payload_sig}"), "2 parts"),
     // A 31 byte seed.
     (
       &format!(
@@ -284,6 +399,16 @@ async fn an_invalid_config_key_is_ignored_and_logged() {
       "31 bytes, expected 32",
     ),
     (&format!("{}=.{rest}", payload), "base64url"),
+    // The post-quantum signature cut short, as a key pasted without
+    // its last line is: 3072 of its 3309 bytes.
+    (
+      &format!(
+        "{payload}.{payload_sig}.{instance_key}.{}",
+        &post_quantum_sig[..4096]
+      ),
+      "post-quantum root signature of the key is 3072 bytes, expected 3309",
+    ),
+    (&format!("{}.AQEB", fixture::HYBRID_KEY), "5 parts"),
   ] {
     let app = TestApp::spawn_with(TestAppOptions {
       config: json!({ "supporter_key": key }),
@@ -343,13 +468,13 @@ async fn admins_set_and_remove_the_key() {
   assert_eq!(info_after.problem, None);
   assert_acme(&info_after);
   assert_eq!(info(&admin).await, info_after);
-  assert_eq!(signed_key(&admin).await, Some(fixture::response()));
-  assert_eq!(signed_key(&user).await, Some(fixture::response()));
+  assert_fixture_answer(signed_key(&admin).await);
+  assert_fixture_answer(signed_key(&user).await);
 
   // Kept across restarts, encrypted at rest.
   app.restart().await;
   let admin = app.log_in("admin").await;
-  assert_eq!(signed_key(&admin).await, Some(fixture::response()));
+  assert_fixture_answer(signed_key(&admin).await);
   assert_eq!(info(&admin).await.source, SupporterKeySource::Stored);
   let secret = instance_private_key();
   for file in ["data/example.db", "data/example.db-wal"] {
@@ -386,6 +511,133 @@ async fn admins_set_and_remove_the_key() {
   );
 }
 
+/// The example gives its root key with the ML-DSA-65 key, so a key
+/// signed with Ed25519 alone is no key here, however valid that
+/// signature: a quantum computer makes one from the root public key,
+/// which sits in the source of the app.
+#[tokio::test]
+async fn a_key_without_a_post_quantum_signature_is_refused() {
+  // As the config's key it stays where it is, is not served, and an
+  // admin reads why.
+  let app = TestApp::spawn_with(TestAppOptions {
+    config: json!({ "supporter_key": fixture::KEY }),
+    ..Default::default()
+  })
+  .await;
+  let admin = app.sign_up("admin").await;
+  let user = app.sign_up("user").await;
+  assert_eq!(signed_key(&user).await, None);
+  let before = info(&admin).await;
+  assert_eq!(before.source, SupporterKeySource::Config);
+  let problem = before.problem.as_deref().expect("no problem");
+  assert!(
+    problem.contains(&format!(
+      "The key has no post-quantum signature, which the root key {} requires here",
+      fixture::ROOT_KEY_ID
+    )),
+    "{problem}"
+  );
+  // The payload still decodes: it names the supporter.
+  let supporter = before.supporter.as_ref().expect("no supporter");
+  assert_eq!(supporter.name, fixture::NAME);
+  assert_eq!(supporter.version, 1);
+  // Such a key brands nothing.
+  let res = admin
+    .supporter_write(SetSupporterBranding {
+      branding: acme_branding(),
+    })
+    .await;
+  assert_eq!(status_of(res), StatusCode::BAD_REQUEST);
+  let logs = app.logs();
+  assert!(
+    logs.contains("it is not served and the badge will not show"),
+    "{logs}"
+  );
+  assert!(logs.contains("no post-quantum signature"), "{logs}");
+
+  // Over the api it is refused with the reason, like every key
+  // which does not verify, and nothing is stored.
+  let refused = |key: String, reason: &'static str| {
+    let admin = &admin;
+    async move {
+      let secret = key.split('.').nth(2).unwrap().to_string();
+      let Err(e) =
+        admin.supporter_write(SetSupporterKey { key }).await
+      else {
+        panic!("A key was accepted: {reason}");
+      };
+      assert_eq!(
+        example_client::error_status(&e),
+        Some(StatusCode::BAD_REQUEST),
+        "{reason}"
+      );
+      let text = format!("{e:#}");
+      assert!(text.contains("Invalid supporter key"), "{text}");
+      assert!(text.contains(reason), "{text}");
+      assert!(!text.contains(&secret), "{text}");
+    }
+  };
+  refused(fixture::KEY.into(), "no post-quantum signature").await;
+  refused(
+    fixture::mint(fixture::APP, "Other Corp", Tier::Sponsor),
+    "no post-quantum signature",
+  )
+  .await;
+
+  // The key with both signatures cut to three parts is no key
+  // without one: the root signed other bytes for it.
+  let [payload, payload_sig, instance_key, post_quantum_sig] =
+    key_parts();
+  refused(
+    format!("{payload}.{payload_sig}.{instance_key}"),
+    "The root signature does not verify",
+  )
+  .await;
+  // Nor does the post-quantum signature of another key go with it,
+  // or the root's own with one byte changed.
+  let other =
+    fixture::mint_hybrid(fixture::APP, "Other Corp", Tier::Sponsor);
+  let other_sig = other.rsplit('.').next().unwrap();
+  refused(
+    format!("{payload}.{payload_sig}.{instance_key}.{other_sig}"),
+    "The post-quantum root signature does not verify",
+  )
+  .await;
+  let mut changed = post_quantum_sig.to_string();
+  let last = if changed.ends_with('A') { "Q" } else { "A" };
+  changed.replace_range(changed.len() - 1.., last);
+  // The last character holds 2 bits of the last byte: another
+  // one is another signature (or no canonical base64url).
+  let res = admin
+    .supporter_write(SetSupporterKey {
+      key: format!(
+        "{payload}.{payload_sig}.{instance_key}.{changed}"
+      ),
+    })
+    .await;
+  assert_eq!(status_of(res), StatusCode::BAD_REQUEST);
+  let mut changed = post_quantum_sig.to_string();
+  let first = if changed.starts_with('A') { "B" } else { "A" };
+  changed.replace_range(..1, first);
+  refused(
+    format!("{payload}.{payload_sig}.{instance_key}.{changed}"),
+    "The post-quantum root signature does not verify",
+  )
+  .await;
+  assert_eq!(info(&admin).await.source, SupporterKeySource::Config);
+  assert_eq!(signed_key(&user).await, None);
+
+  // The key with both signatures is taken, and served.
+  let stored = admin
+    .supporter_write(SetSupporterKey { key: wrapped_key() })
+    .await
+    .unwrap();
+  assert_eq!(stored.source, SupporterKeySource::Stored);
+  assert_eq!(stored.problem, None);
+  assert_acme(&stored);
+  assert_fixture_answer(signed_key(&user).await);
+}
+
 #[tokio::test]
 async fn a_stored_key_is_used_over_the_config_key() {
   // The config's key parses but does not verify: another instance
@@ -416,14 +668,14 @@ async fn a_stored_key_is_used_over_the_config_key() {
   // The stored key wins.
   let stored = admin
     .supporter_write(SetSupporterKey {
-      key: fixture::KEY.into(),
+      key: fixture::HYBRID_KEY.into(),
     })
     .await
     .unwrap();
   assert_eq!(stored.source, SupporterKeySource::Stored);
   assert!(stored.config_key);
   assert_eq!(stored.problem, None);
-  assert_eq!(signed_key(&admin).await, Some(fixture::response()));
+  assert_fixture_answer(signed_key(&admin).await);
 
   // Removing it falls back to the config's.
   let removed =
@@ -475,7 +727,7 @@ async fn only_a_key_which_verifies_is_set_served_and_branded() {
   refused(other_instance_key(), "root signature does not verify")
     .await;
   refused(
-    fixture::mint("cicada", "Acme Corp", Tier::Organization),
+    fixture::mint_hybrid("cicada", "Acme Corp", Tier::Organization),
     "is for `cicada`",
   )
   .await;
@@ -484,9 +736,12 @@ async fn only_a_key_which_verifies_is_set_served_and_branded() {
   assert_eq!(status_of(brand().await), StatusCode::BAD_REQUEST);
 
   // An individual's key verifies and is served, without branding.
-  let individual =
-    set(fixture::mint("komodo", "Ada Lovelace", Tier::Individual))
-      .await;
+  let individual = set(fixture::mint_hybrid(
+    "komodo",
+    "Ada Lovelace",
+    Tier::Individual,
+  ))
+  .await;
   assert_eq!(individual.problem, None);
   assert_eq!(individual.supporter.unwrap().tier, Tier::Individual);
   assert!(signed_key(&user).await.is_some());
@@ -494,13 +749,15 @@ async fn only_a_key_which_verifies_is_set_served_and_branded() {
 
   // A sponsor's is served and branded.
   let sponsor =
-    set(fixture::mint("komodo", "Acme Corp", Tier::Sponsor)).await;
+    set(fixture::mint_hybrid("komodo", "Acme Corp", Tier::Sponsor))
+      .await;
   assert_eq!(sponsor.problem, None);
   assert!(signed_key(&user).await.is_some());
   assert_eq!(brand().await.unwrap(), acme_branding());
 
   // A refused key changes nothing: the key in use stays in use.
-  let served = signed_key(&user).await;
+  let served = comparable(signed_key(&user).await);
+  assert!(served.is_some());
   refused(other_instance_key(), "root signature does not verify")
     .await;
   assert_eq!(
@@ -511,7 +768,7 @@ async fn only_a_key_which_verifies_is_set_served_and_branded() {
   assert_eq!(still.source, SupporterKeySource::Stored);
   assert_eq!(still.supporter.unwrap().tier, Tier::Sponsor);
   assert_eq!(still.problem, None);
-  assert_eq!(signed_key(&user).await, served);
+  assert_eq!(comparable(signed_key(&user).await), served);
   assert!(!app.logs().contains(instance_private_key()));
 
   // It is verified again at startup.
@@ -598,7 +855,7 @@ async fn admins_set_the_branding_of_an_organization_key() {
   let user = app.sign_up("user").await;
   admin
     .supporter_write(SetSupporterKey {
-      key: fixture::KEY.into(),
+      key: fixture::HYBRID_KEY.into(),
     })
     .await
     .unwrap();
@@ -830,7 +1087,7 @@ async fn the_largest_uploaded_icon_fits_the_api() {
   let user = app.sign_up("user").await;
   admin
     .supporter_write(SetSupporterKey {
-      key: fixture::KEY.into(),
+      key: fixture::HYBRID_KEY.into(),
     })
     .await
     .unwrap();
@@ -976,7 +1233,7 @@ async fn admin_workloads_can_not_manage_the_key() {
   workload.read(ListUsers {}).await.unwrap();
 
   // What every user reads: the badge and its branding.
-  assert_eq!(signed_key(&workload).await, Some(fixture::response()));
+  assert_fixture_answer(signed_key(&workload).await);
   assert_eq!(branding(&workload).await, SupporterBranding::default());
 
   // The management requests, refused. The key it tries to set
@@ -984,7 +1241,7 @@ async fn admin_workloads_can_not_manage_the_key() {
   let res = workload.supporter_read(GetSupporterKeyInfo {}).await;
   assert_eq!(status_of(res), StatusCode::FORBIDDEN);
   let other_key =
-    fixture::mint(fixture::APP, "Other Corp", Tier::Sponsor);
+    fixture::mint_hybrid(fixture::APP, "Other Corp", Tier::Sponsor);
   let res = workload
     .supporter_write(SetSupporterKey { key: other_key })
     .await;
@@ -1079,13 +1336,13 @@ async fn disabled_users_are_refused_the_supporter_api() {
     );
   }
   // The others still get the key, and nothing changed.
-  assert_eq!(signed_key(&admin).await, Some(fixture::response()));
+  assert_fixture_answer(signed_key(&admin).await);
   assert_eq!(branding(&admin).await, SupporterBranding::default());
 
   // Enabled again, they can.
   set_access(&admin, &other_id, true, true).await;
   let relogged = app.log_in("other").await;
-  assert_eq!(signed_key(&relogged).await, Some(fixture::response()));
+  assert_fixture_answer(signed_key(&relogged).await);
   assert_acme(&info(&api).await);
 }
 
@@ -1105,10 +1362,9 @@ async fn malformed_variant_requests_are_unprocessable() {
   )
   .await;
   assert_eq!(res.status(), StatusCode::OK);
-  assert_eq!(
+  assert_fixture_answer(Some(
     res.json::<SignedSupporterKey>().await.unwrap(),
-    fixture::response()
-  );
+  ));
 
   for (api, variant, params, says) in [
     (
@@ -1178,7 +1434,7 @@ async fn signed_requests_manage_the_key() {
     .unwrap();
   assert_eq!(set.source, SupporterKeySource::Stored);
   assert_acme(&set);
-  assert_eq!(signed_key(&signed).await, Some(fixture::response()));
+  assert_fixture_answer(signed_key(&signed).await);
   let res = supporter_variant(
     &signed,
     "read",
@@ -1187,10 +1443,9 @@ async fn signed_requests_manage_the_key() {
   )
   .await;
   assert_eq!(res.status(), StatusCode::OK);
-  assert_eq!(
+  assert_fixture_answer(Some(
     res.json::<SignedSupporterKey>().await.unwrap(),
-    fixture::response()
-  );
+  ));
   let removed =
     signed.supporter_write(DeleteSupporterKey {}).await.unwrap();
   assert_eq!(removed.source, SupporterKeySource::None);

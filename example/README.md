@@ -25,7 +25,7 @@ Which crate is used where:
 
 | Crate | Used for |
 | --- | --- |
-| `mogh_auth_server` / `mogh_auth_client` | Everything under `/auth`: local login, OIDC, passkey + TOTP 2FA, api keys (key + secret) and signing keys (signed requests, each accepted once: `accept_signed_request` with the lib's `replay::SeenSignatures`), stored login providers, token exchange, workload identity, login records (`record_login`, the `logins` table). App side in `server/src/auth.rs`. |
+| `mogh_auth_server` / `mogh_auth_client` | Everything under `/auth`: local login, OIDC, passkey + TOTP 2FA, api keys (key + secret) and signing keys (signed requests, each accepted once: `accept_signed_request` with the lib's `replay::SeenSignatures`; enrolled with their post-quantum key: `pin_signing_key_post_quantum`, the `post_quantum` column, the `signing_key_post_quantum_signatures` config), stored login providers, token exchange, workload identity, login records (`record_login`, the `logins` table). App side in `server/src/auth.rs`. |
 | `mogh_resolver` | The request types in `client/rs/src/api`, resolved in `server/src/api`. |
 | `mogh_server` | Serving, security headers, CORS, sessions, static UI hosting (`server/src/api/mod.rs`). |
 | `mogh_config` / `mogh_secret_file` | Config files + env overrides + `_FILE` secrets (`server/src/config.rs`). |
@@ -33,10 +33,10 @@ Which crate is used where:
 | `mogh_error` | Error responses with status codes, everywhere. |
 | `mogh_rate_limit` / `mogh_request_ip` | Auth rate limiters (`server/src/state.rs`), client ip, cidr whitelists. |
 | `mogh_encryption` | Secrets at rest: TOTP secrets, passkeys, provider client secrets, notes (`server/src/crypto.rs`), and `SealText` / `OpenText`. |
-| `mogh_pki` | `GenerateKeyPair` (the Ed25519 keys of signing keys). The auth server verifies signed requests with it. |
+| `mogh_pki` | `GenerateKeyPair` (the Ed25519 keys of signing keys). The auth server verifies signed requests with it: the Ed25519 signature, and the ML-DSA-65 one of the key derived from the same private key. |
 | `mogh_cache` | Cached login providers / trusted issuers, and the `GetStats` timeout cache. |
 | `mogh_validations` | Note titles, groups, `ValidateString`. |
-| `mogh_supporter` | The supporter api under `/supporter`: `SupporterImpl` in `server/src/auth.rs` (the `supporter_key` config, the stored key and an organization's branding in the database), the badge and the branded home button in the topbar (`ui/src/app`) and the settings section (`ui/src/pages/settings.tsx`), from `mogh_ui`. The example plays `komodo`, the app of the crate's fixture key, and trusts the fixture's test root, which a release must not. |
+| `mogh_supporter` | The supporter api under `/supporter`: `SupporterImpl` in `server/src/auth.rs` (the `supporter_key` config, the stored key and an organization's branding in the database), the badge and the branded home button in the topbar (`ui/src/app`) and the settings section (`ui/src/pages/settings.tsx`), from `mogh_ui`. The example plays `komodo`, the app of the crate's fixture key, and trusts the fixture's test root, which a release must not. It gives the test root with its ML-DSA-65 key (`fixture::HYBRID_ROOT`, the same entry in `ui/src/lib/supporter.ts`), so only a key with a post-quantum signature verifies. |
 
 ## Run it
 
@@ -65,9 +65,12 @@ unset (`mogh_config::EnvSource`, which `server/src/config.rs` builds with
 server refuses to start with a shorter one (`[FATAL] Invalid 'jwt_secret'`);
 without one it uses a random secret, which logs everybody out on restart.
 
-To see the supporter badge, paste the key of `mogh_supporter::fixture`
-(`supporter/rs/src/fixture.rs`) into the settings page as the admin, or
-set it as `EXAMPLE_SUPPORTER_KEY`. The key is an organization's, so the
+To see the supporter badge, paste the key with a post-quantum signature
+of `mogh_supporter::fixture` (`HYBRID_KEY` in `supporter/rs/src/fixture.rs`,
+or the `key` of `hybrid_fixture` in `supporter/test_vectors.json`, in one
+piece) into the settings page as the admin, or set it as
+`EXAMPLE_SUPPORTER_KEY`. The fixture's `KEY`, signed with Ed25519 alone,
+is refused with the reason. The key is an organization's, so the
 settings then also offer its branding: an icon (eg. `/mogh-512x512.png`,
 or an uploaded image), its size, hiding the name next to it, and showing
 it in place of the "Mogh Example" home button. The UI compares the key
@@ -123,7 +126,7 @@ config and key files) plus an in process mock identity provider, see
 | --- | --- |
 | `local_auth` | Signup / login, validation, registration settings, locked usernames, credential updates |
 | `two_factor` | TOTP enrollment + login, retries, replay across restarts, recovery codes |
-| `api_keys` | Api keys + signing keys, signature binding, expiry, cidr whitelists, ownership, replays refused on every api |
+| `api_keys` | Api keys + signing keys, signature binding, expiry, cidr whitelists, ownership, replays refused on every api, enrollment with the post-quantum key and its three policies |
 | `logins` | One login record per local login, second factor, provider callback and token exchange, none for refusals |
 | `oidc` | Signup / login / linking through the provider, groups, allowed + admin groups, 2FA, callback + redirect checks, failures sent back to the login page |
 | `providers` | Admin managed login providers: secrets, validation, static providers, restarts |
@@ -132,7 +135,7 @@ config and key files) plus an in process mock identity provider, see
 | `reauth` | Credential changes need a recent login, api keys can't make them, disabling the check |
 | `security` | Rate limiting, forwarded ips / trusted proxies, user cidr whitelist, headers, CORS, session cookie |
 | `app_api` | The resolver api: ownership, validation, encryption at rest, caching, both request forms |
-| `supporter` | The supporter api: config forms, the signed answer the fixture pins, nonce checks, invalid keys ignored and logged without the key, admins setting and removing the key (persisted encrypted, used over the config's), an organization's branding (validated, for admins and organization keys, persisted, an uploaded icon never logged) |
+| `supporter` | The supporter api: config forms, the signed answer the fixture pins (both signatures of the root, of the nonce, and both instance public keys), nonce checks, invalid keys ignored and logged without the key, a key without a post-quantum signature refused, admins setting and removing the key (persisted encrypted, used over the config's), an organization's branding (validated, for admins and organization keys, persisted, an uploaded icon never logged) |
 | `server` | Static UI hosting, config layering, startup failures, token expiry, json logs |
 
 Passkeys need an authenticator, they are covered by the browser tests.
@@ -148,7 +151,10 @@ npm run test:e2e
 
 Playwright builds and starts the mock identity provider and the server (fresh
 database in `ui/.e2e`) by itself. Covered: local signup / login, the react-query
-read / write / execute hooks (notes, tools), api keys, logging in again for
+read / write / execute hooks (notes, tools), api keys, signing keys enrolled
+with their post-quantum key (registered as `<public key>.<fingerprint>` through
+the form, or by their first request signed with both keys from node, shown
+with mogh_ui's `PostQuantumStatus`; skipped on a node without ML-DSA-65), logging in again for
 credential changes, TOTP (retry, recovery code, cancel), passkeys with the virtual authenticator of the browser, OIDC login
 / linking / second factor through the provider's pages, the admin settings
 (`LoginProvidersTable`, `TrustedIssuersTable`, users) and the provider / issuer
@@ -156,7 +162,9 @@ pages they lead to (`/login-providers/:id`, `/trusted-issuers/:id`: mogh_ui's
 `LoginProviderPage` / `TrustedIssuerPage`, as Komodo and Cicada mount them),
 and the supporter key
 (set and removed in the settings, the badge following without a reload; not
-shown for an answer changed on the way or signed for another nonce; verified
+shown for an answer changed on the way or signed for another nonce, for an
+answer whose signatures are all valid and Ed25519 alone, or for one with a
+post-quantum signature missing or changed; verified
 in JavaScript on a page without WebCrypto, as over plain http from another
 host, or whose WebCrypto lacks Ed25519; an organization's branding: icon url
 and upload, size, the icon alone without the name, and the home button).

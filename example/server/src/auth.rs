@@ -9,7 +9,8 @@ use mogh_auth_client::{
   api::manage::CreateApiKey,
   config::{
     ExternalLoginKind, ExternalLoginProvider,
-    ExternalLoginProviderConfig, TrustedIssuer,
+    ExternalLoginProviderConfig, PostQuantumSignatures,
+    TrustedIssuer,
   },
 };
 use mogh_auth_server::{
@@ -902,13 +903,21 @@ impl AuthImpl for ExampleAuthImpl {
     true
   }
 
+  fn signing_key_post_quantum_signatures(
+    &self,
+  ) -> PostQuantumSignatures {
+    core_config().signing_key_post_quantum_signatures
+  }
+
   /// A signed request whose signer authenticated, right before it is
-  /// handled: a second one with its signature is a replay, refused
-  /// (401). The auth server calls this once for every signed request,
-  /// on the app's apis, the auth management api and the supporter api
-  /// alike. In memory, as the example runs one instance: the store
-  /// keeps each signature for the tolerance plus the body timeout of
-  /// this impl (the defaults, 1 s + 30 s).
+  /// handled: a second one of the same key, timestamp and nonce is a
+  /// replay, refused (401). The auth server calls this once for
+  /// every signed request, on the app's apis, the auth management
+  /// api and the supporter api alike, and enrolls the signing key of
+  /// a request this accepted (`pin_signing_key_post_quantum`). In
+  /// memory, as the example runs one instance: the store keeps each
+  /// request for the tolerance plus the body timeout of this impl
+  /// (the defaults, 1 s + 30 s).
   fn accept_signed_request(
     &self,
     accepted: AcceptedSignature,
@@ -923,19 +932,43 @@ impl AuthImpl for ExampleAuthImpl {
     user_id: String,
     body: CreateApiKey,
     public_key: String,
+    post_quantum: Option<String>,
   ) -> DynFuture<mogh_error::Result<()>> {
     Box::pin(async move {
       db::create_api_key(
-        &new_api_key(
-          user_id,
-          body,
-          public_key,
-          ApiKeyKind::SigningKey,
-        ),
+        &ApiKey {
+          post_quantum,
+          ..new_api_key(
+            user_id,
+            body,
+            public_key,
+            ApiKeyKind::SigningKey,
+          )
+        },
         "",
       )
       .await
       .map_err(Into::into)
+    })
+  }
+
+  /// The first request a signing key signed with both of its keys,
+  /// accepted and about to be handled: the auth server enrolls the
+  /// key with the post-quantum one
+  /// (`middleware::accept_signed_request`), which every later
+  /// request then has to be signed with too. Returns the fingerprint
+  /// the key has after that, which the auth server compares with the
+  /// request's: of two first requests arriving together, the one
+  /// signed with another post-quantum key is refused.
+  fn pin_signing_key_post_quantum(
+    &self,
+    public_key: String,
+    fingerprint: String,
+  ) -> DynFuture<mogh_error::Result<Option<String>>> {
+    Box::pin(async move {
+      db::pin_signing_key_post_quantum(&public_key, &fingerprint)
+        .await
+        .map_err(Into::into)
     })
   }
 
@@ -956,6 +989,7 @@ impl AuthImpl for ExampleAuthImpl {
             enabled: true,
             expires: stored_expires(api_key.api_key.expires),
             cidr_whitelist: api_key.api_key.cidr_whitelist,
+            post_quantum: api_key.api_key.post_quantum,
           });
       Ok(api_key)
     })
@@ -1055,6 +1089,7 @@ fn new_api_key(
     expires: i64::try_from(body.expires).unwrap_or(i64::MAX),
     cidr_whitelist: body.cidr_whitelist,
     created_at: db::unix_timestamp_ms(),
+    post_quantum: None,
   }
 }
 
@@ -1176,9 +1211,11 @@ impl SupporterImpl for ExampleAuthImpl {
 
   /// The example trusts the test root of the fixture, which a release
   /// must never: an app hardcodes its own root keys of mogh.tech here
-  /// (and the same ones in its UI).
+  /// (and the same ones in its UI). The test root is given with its
+  /// ML-DSA-65 key, as an app gives a root key which signs with both:
+  /// only a key with both signatures of the root verifies.
   fn supporter_root_keys(&self) -> &'static [&'static str] {
-    &[mogh_supporter::fixture::ROOT]
+    &[mogh_supporter::fixture::HYBRID_ROOT]
   }
 
   /// Decrypted into a buffer wiped on drop (`crypto::open` moves

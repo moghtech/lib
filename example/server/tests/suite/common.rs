@@ -231,6 +231,17 @@ impl TestApp {
     }
   }
 
+  /// [Self::restart] with more environment variables, which override
+  /// the config file (and the ones the app was started with).
+  pub async fn restart_with_env(&mut self, env: &[(&str, &str)]) {
+    self.env.extend(
+      env
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_string())),
+    );
+    self.restart().await;
+  }
+
   async fn wait_until_ready(&mut self) -> Result<(), String> {
     let reqwest = reqwest::Client::new();
     for _ in 0..200 {

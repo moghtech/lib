@@ -750,6 +750,7 @@ struct ApiKeyRow {
   expires: i64,
   cidr_whitelist: String,
   created_at: i64,
+  post_quantum: Option<String>,
 }
 
 pub struct DbApiKey {
@@ -771,6 +772,7 @@ impl TryFrom<ApiKeyRow> for DbApiKey {
         expires: row.expires,
         cidr_whitelist: from_json(&row.cidr_whitelist)?,
         created_at: row.created_at,
+        post_quantum: row.post_quantum,
       },
       hashed_secret: row.secret,
     })
@@ -783,8 +785,8 @@ pub async fn create_api_key(
 ) -> anyhow::Result<()> {
   sqlx::query(
     "INSERT INTO api_keys
-      (key, kind, secret, user_id, name, expires, cidr_whitelist, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      (key, kind, secret, user_id, name, expires, cidr_whitelist, created_at, post_quantum)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
   )
   .bind(&api_key.key)
   .bind(api_key.kind.to_string())
@@ -794,10 +796,34 @@ pub async fn create_api_key(
   .bind(api_key.expires)
   .bind(to_json(&api_key.cidr_whitelist)?)
   .bind(api_key.created_at)
+  .bind(&api_key.post_quantum)
   .execute(db())
   .await
   .context("Failed to create api key")?;
   Ok(())
+}
+
+/// Enrolls the signing key `public_key` with the ML-DSA-65 key of
+/// `fingerprint`, unless it is enrolled already, and returns the
+/// fingerprint it has after that (`None` when there is no such key):
+/// one statement, so of two first requests arriving together one
+/// wins, both learn which, and a stored fingerprint is never
+/// replaced.
+pub async fn pin_signing_key_post_quantum(
+  public_key: &str,
+  fingerprint: &str,
+) -> anyhow::Result<Option<String>> {
+  sqlx::query_scalar(
+    "UPDATE api_keys SET post_quantum = COALESCE(post_quantum, ?)
+     WHERE key = ? AND kind = ?
+     RETURNING post_quantum",
+  )
+  .bind(fingerprint)
+  .bind(public_key)
+  .bind(ApiKeyKind::SigningKey.to_string())
+  .fetch_optional(db())
+  .await
+  .context("Failed to enroll signing key")
 }
 
 pub async fn find_api_key(

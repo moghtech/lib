@@ -46,8 +46,11 @@ envy = "0.4.2"
 
 [dev-dependencies]
 example_mock_idp = { path = "../mock_idp" }
+# hybrid: the post-quantum key of a signing key (api_keys suite).
+mogh_pki = { workspace = true, features = ["hybrid"] }
 # http2: request signatures over HTTP/2 (api_keys suite).
 reqwest = { workspace = true, features = ["cookies", "http2"] }
+data-encoding.workspace = true
 totp-rs.workspace = true
 tempfile = "3"
 

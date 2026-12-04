@@ -2,7 +2,8 @@ use std::{path::PathBuf, sync::OnceLock};
 
 use anyhow::Context as _;
 use mogh_auth_client::config::{
-  OidcConfig, TokenExchangeConfig, TrustedIssuer,
+  OidcConfig, PostQuantumSignatures, TokenExchangeConfig,
+  TrustedIssuer,
 };
 use mogh_config::{ConfigLoader, EnvSource};
 use mogh_logger::{LogApp, LoggingConfig};
@@ -79,6 +80,12 @@ pub struct CoreConfig {
   /// a login at most this long ago. 0 disables the check for
   /// sessions; api keys are refused them either way.
   pub reauthentication_window_seconds: u64,
+  /// Which requests signed with a signing key are taken without the
+  /// post-quantum signature: `optional`, `enrolled` (the default: a
+  /// key which signed with both keys before has to) or `required`
+  /// (only keys registered with their post-quantum key, signing with
+  /// both).
+  pub signing_key_post_quantum_signatures: PostQuantumSignatures,
   /// Send the browser back to the login page when an external
   /// login fails, instead of answering with the JSON error.
   pub login_error_redirect: bool,
@@ -141,6 +148,7 @@ impl Default for CoreConfig {
       lock_login_credentials_for: Vec::new(),
       bcrypt_cost: 10,
       reauthentication_window_seconds: 15 * 60,
+      signing_key_post_quantum_signatures: Default::default(),
       login_error_redirect: true,
       oidc: Default::default(),
       oidc_token_exchange: Default::default(),

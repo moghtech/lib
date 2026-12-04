@@ -98,6 +98,13 @@ export interface ApiKey {
 	expires: I64;
 	cidr_whitelist: string[];
 	created_at: I64;
+	/**
+	 * Signing keys: the fingerprint of the ML-DSA-65 key the key is
+	 * enrolled with, which its requests have to be signed with too.
+	 * None for a key which is not enrolled: it is with its first
+	 * request signed with both keys.
+	 */
+	post_quantum?: string;
 }
 
 /** Response for [ListApiKeys]. */
