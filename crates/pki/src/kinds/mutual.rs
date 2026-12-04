@@ -1,13 +1,45 @@
+//! Handshakes over the X25519 keys of [PkiKind::Mutual], in which
+//! each side proves it holds its private key to the other.
+//!
+//! With the `hybrid` feature: `HybridNoiseHandshake`, which mixes an
+//! ML-KEM-768 exchange into its keys, has each side prove the
+//! ML-DSA-65 key which goes with its X25519 key, and ends in a
+//! session (`NoiseSession`). [MutualNoiseHandshake] is the handshake
+//! before 4.2, which authenticates and nothing more.
+
 use anyhow::Context;
 use zeroize::Zeroizing;
 
 use crate::{PkiKind, key::check_raw_public_key};
 
+#[cfg(feature = "hybrid")]
+mod hybrid;
+
+#[cfg(feature = "hybrid")]
+pub use hybrid::{
+  HybridNoiseHandshake, LegacyHandshake, NoiseSession, SessionOpener,
+  SessionSealer, sealed_len,
+};
+
 /// Wrapper around [snow::HandshakeState] to streamline this implementation
 ///
 /// A Noise XX handshake ([PkiKind::Mutual]) over X25519 keys.
+///
+/// It tells each side the other's public key, and ends there: what
+/// the two sides send each other afterwards has nothing of the
+/// handshake in it. Whoever sits between them can pass the three
+/// messages on, and then read and change everything which follows,
+/// unless the connection underneath is authenticated by other means
+/// (TLS with a verified certificate). `HybridNoiseHandshake` (the
+/// `hybrid` feature) ends in a session encrypted with the keys of
+/// the handshake instead. The two don't speak to each other.
+#[deprecated(
+  since = "4.2.0",
+  note = "nothing sent after this handshake is bound to it: use `HybridNoiseHandshake` (the `hybrid` feature) and its session"
+)]
 pub struct MutualNoiseHandshake(snow::HandshakeState);
 
+#[allow(deprecated)]
 impl MutualNoiseHandshake {
   /// Takes the private key in any form
   /// [crate::Pkcs8PrivateKey::maybe_raw_bytes] accepts.

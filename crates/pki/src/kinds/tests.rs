@@ -1,3 +1,6 @@
+// The handshake before 4.2 keeps its tests.
+#![allow(deprecated)]
+
 use data_encoding::{BASE64, HEXLOWER};
 
 use crate::{
@@ -490,7 +493,7 @@ struct ForgingDh {
   forged: bool,
 }
 
-const FORGED: [u8; 32] = [0xaa; 32];
+pub(crate) const FORGED: [u8; 32] = [0xaa; 32];
 
 impl snow::types::Dh for ForgingDh {
   fn name(&self) -> &'static str {
@@ -569,8 +572,16 @@ impl snow::resolvers::CryptoResolver for ForgingResolver {
 }
 
 fn forging_builder() -> snow::Builder<'static> {
+  forging_builder_for(PkiKind::MUTUAL)
+}
+
+/// A snow builder whose side claims a low order static key when
+/// given [FORGED] as its private key, for the noise `params`.
+pub(crate) fn forging_builder_for(
+  params: &str,
+) -> snow::Builder<'static> {
   snow::Builder::with_resolver(
-    PkiKind::MUTUAL.parse().unwrap(),
+    params.parse().unwrap(),
     Box::new(ForgingResolver),
   )
 }
@@ -635,4 +646,318 @@ fn mutual_refuses_a_low_order_initiator_key() {
     .unwrap(),
     client.public
   );
+}
+
+/// Hybrid signatures: an Ed25519 and an ML-DSA-65 signature by the
+/// two keys of a signature key.
+#[cfg(feature = "hybrid")]
+mod hybrid_signature {
+  use super::*;
+  use crate::{
+    pq::{HybridPublicKey, PqPublicKey},
+    signature::hybrid::{self, HybridSigner},
+  };
+
+  /// The Ed25519 key of RFC 8410, section 10.3, and the fingerprint
+  /// of the ML-DSA-65 key which goes with it (see the tests of
+  /// `pq`).
+  const PRIVATE: &str = "MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC";
+  const PUBLIC: &str =
+    "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=";
+  const FINGERPRINT: &str =
+    "LGZTg0UHCkNViPgfYef7dxuKnwTCAN2hye+H65uG+LM=";
+
+  /// An ML-DSA-65 signature Go made with that key, see the tests of
+  /// `pq`.
+  const GO_MESSAGE: &[u8] = b"mogh_pki ML-DSA-65 test vector";
+  const GO_SIGNATURE: &str = include_str!("pq/vectors/go.sig.b64");
+
+  fn private() -> Pkcs8PrivateKey {
+    Pkcs8PrivateKey::from(PRIVATE.to_string())
+  }
+
+  fn public() -> SpkiPublicKey {
+    SpkiPublicKey::from(PUBLIC.to_string())
+  }
+
+  #[track_caller]
+  fn assert_err(result: anyhow::Result<()>, expected: &str) {
+    let e = result.unwrap_err();
+    assert!(format!("{e:#}").contains(expected), "{e:#}");
+  }
+
+  #[test]
+  fn a_hybrid_signature_is_both_signatures_of_the_message() {
+    let signer = HybridSigner::new(&private()).unwrap();
+    assert_eq!(signer.public_key().as_str(), PUBLIC);
+    assert_eq!(
+      signer.post_quantum_public_key().fingerprint().as_str(),
+      FINGERPRINT
+    );
+    assert_eq!(
+      signer.hybrid_public_key().to_string(),
+      format!("{PUBLIC}.{FINGERPRINT}")
+    );
+    let post_quantum = signer.post_quantum_public_key().clone();
+    let message = b"request";
+
+    for signature in [
+      signer.sign(message).unwrap(),
+      hybrid::sign(&private(), message).unwrap(),
+    ] {
+      // 64 + 3309 bytes, base64.
+      assert_eq!(signature.len(), 4500);
+      assert_eq!(hybrid::ENCODED_SIGNATURE_LEN, 4500);
+      assert_eq!(hybrid::SIGNATURE_LEN, 3373);
+      assert!(hybrid::well_formed(&signature));
+      hybrid::verify(&public(), &post_quantum, message, &signature)
+        .unwrap();
+
+      let bytes = BASE64.decode(signature.as_bytes()).unwrap();
+      // The Ed25519 signature of the message as it is...
+      assert_eq!(
+        BASE64.encode(&bytes[..64]),
+        signature::sign(&private(), message).unwrap()
+      );
+      // ...followed by the ML-DSA-65 one.
+      post_quantum.verify(message, &bytes[64..]).unwrap();
+    }
+    // The ML-DSA-65 half is new each time.
+    assert_ne!(
+      signer.sign(message).unwrap(),
+      signer.sign(message).unwrap()
+    );
+
+    // With the ML-DSA-65 half of another implementation.
+    let ed25519 = BASE64
+      .decode(
+        signature::sign(&private(), GO_MESSAGE).unwrap().as_bytes(),
+      )
+      .unwrap();
+    let go = BASE64.decode(GO_SIGNATURE.trim().as_bytes()).unwrap();
+    let signature = BASE64.encode(&[ed25519, go].concat());
+    hybrid::verify(&public(), &post_quantum, GO_MESSAGE, &signature)
+      .unwrap();
+
+    // Nothing of the keys in the debug output.
+    let debug = format!("{signer:?}");
+    assert!(debug.contains(PUBLIC), "{debug}");
+    assert!(!debug.contains("MC4C"), "{debug}");
+    assert!(debug.len() < 200, "{debug}");
+  }
+
+  #[test]
+  fn a_hybrid_signature_needs_both_halves_to_verify() {
+    let signer = HybridSigner::new(&private()).unwrap();
+    let post_quantum = signer.post_quantum_public_key().clone();
+    let message = b"request";
+    let signature = signer.sign(message).unwrap();
+
+    // Another message.
+    assert_err(
+      hybrid::verify(
+        &public(),
+        &post_quantum,
+        b"requesT",
+        &signature,
+      ),
+      "The Ed25519 part of the signature",
+    );
+
+    // Another Ed25519 key, another ML-DSA-65 key.
+    let other = EncodedKeyPair::generate(PkiKind::Signature).unwrap();
+    let other_signer = HybridSigner::new(&other.private).unwrap();
+    assert_err(
+      hybrid::verify(
+        &other.public,
+        &post_quantum,
+        message,
+        &signature,
+      ),
+      "The Ed25519 part of the signature",
+    );
+    assert_err(
+      hybrid::verify(
+        &public(),
+        other_signer.post_quantum_public_key(),
+        message,
+        &signature,
+      ),
+      "The ML-DSA-65 part of the signature",
+    );
+
+    // Either half changed.
+    for (index, part) in [
+      (0, "The Ed25519 part"),
+      (31, "The Ed25519 part"),
+      (63, "The Ed25519 part"),
+      (64, "The ML-DSA-65 part"),
+      (2000, "The ML-DSA-65 part"),
+      (3372, "The ML-DSA-65 part"),
+    ] {
+      assert_err(
+        hybrid::verify(
+          &public(),
+          &post_quantum,
+          message,
+          &tamper(&signature, index),
+        ),
+        part,
+      );
+    }
+
+    // Whoever holds one of the two private keys (the Ed25519 one,
+    // which a quantum computer finds) signs one half only: with the
+    // other half of somebody else, or of another message, it is no
+    // signature.
+    let other_message = signer.sign(b"another request").unwrap();
+    let stolen_ed25519 = BASE64.decode(signature.as_bytes()).unwrap();
+    let theirs = BASE64
+      .decode(other_signer.sign(message).unwrap().as_bytes())
+      .unwrap();
+    let another = BASE64.decode(other_message.as_bytes()).unwrap();
+    for (ed25519, ml_dsa, part) in [
+      (&stolen_ed25519, &theirs, "The ML-DSA-65 part"),
+      (&stolen_ed25519, &another, "The ML-DSA-65 part"),
+      (&theirs, &stolen_ed25519, "The Ed25519 part"),
+      (&another, &stolen_ed25519, "The Ed25519 part"),
+    ] {
+      let mixed =
+        BASE64.encode(&[&ed25519[..64], &ml_dsa[64..]].concat());
+      assert_err(
+        hybrid::verify(&public(), &post_quantum, message, &mixed),
+        part,
+      );
+    }
+
+    // Two signatures of the same message by the same keys mix into
+    // a third one: a signature doesn't tell a replay, the message
+    // has to.
+    let second = BASE64
+      .decode(signer.sign(message).unwrap().as_bytes())
+      .unwrap();
+    let mixed =
+      BASE64.encode(&[&stolen_ed25519[..64], &second[64..]].concat());
+    assert_ne!(mixed, signature);
+    hybrid::verify(&public(), &post_quantum, message, &mixed)
+      .unwrap();
+
+    // An ML-DSA-65 key which is none.
+    assert!(
+      hybrid::verify(
+        &public(),
+        &PqPublicKey::from(PUBLIC.to_string()),
+        message,
+        &signature
+      )
+      .is_err()
+    );
+  }
+
+  #[test]
+  fn hybrid_and_ed25519_signatures_are_not_each_other() {
+    let signer = HybridSigner::new(&private()).unwrap();
+    let post_quantum = signer.post_quantum_public_key().clone();
+    let message = b"request";
+    let hybrid_signature = signer.sign(message).unwrap();
+    let ed25519_signature =
+      signature::sign(&private(), message).unwrap();
+
+    assert_err(
+      hybrid::verify(
+        &public(),
+        &post_quantum,
+        message,
+        &ed25519_signature,
+      ),
+      "A hybrid signature has 4500 characters, got 88",
+    );
+    assert!(!hybrid::well_formed(&ed25519_signature));
+    assert!(
+      signature::verify(&public(), message, &hybrid_signature)
+        .is_err()
+    );
+    assert!(!signature::well_formed(&hybrid_signature));
+  }
+
+  #[test]
+  fn hybrid_signature_well_formed() {
+    let signature = HybridSigner::new(&private())
+      .unwrap()
+      .sign(b"request")
+      .unwrap();
+    assert!(hybrid::well_formed(&signature));
+    assert!(signature.ends_with("=="));
+    // Whether it verifies is another question.
+    assert!(hybrid::well_formed(&BASE64.encode(&[0u8; 3373])));
+
+    let mut trailing_bits = signature.clone().into_bytes();
+    // The last character before the padding holds four bits past
+    // the last byte.
+    let last = trailing_bits.len() - 3;
+    trailing_bits[last] = match trailing_bits[last] {
+      b'A' => b'B',
+      b'Q' => b'R',
+      b'g' => b'h',
+      b'w' => b'x',
+      other => {
+        panic!("{} is no canonical last character", other as char)
+      }
+    };
+    let trailing_bits = String::from_utf8(trailing_bits).unwrap();
+
+    for (no_signature, why) in [
+      (String::new(), "empty"),
+      (signature[..4496].to_string(), "short"),
+      (format!("{signature}AAAA"), "long"),
+      (BASE64.encode(&[0u8; 3372]), "3372 bytes"),
+      (BASE64.encode(&[0u8; 3374]), "3374 bytes"),
+      (BASE64.encode(&[0u8; 3375]), "3375 bytes, 4500 characters"),
+      (trailing_bits, "bits past the last byte"),
+      (signature.replace('+', "-"), "the url safe alphabet"),
+      (format!(" {}", &signature[1..]), "a space"),
+      (format!("{}\n", &signature[..4499]), "a line break"),
+    ] {
+      assert!(!hybrid::well_formed(&no_signature), "{why}");
+      let signer = HybridSigner::new(&private()).unwrap();
+      assert!(
+        hybrid::verify(
+          &public(),
+          signer.post_quantum_public_key(),
+          b"request",
+          &no_signature
+        )
+        .is_err(),
+        "{why}"
+      );
+    }
+  }
+
+  #[test]
+  fn only_a_signature_key_signs_hybrid() {
+    let mutual = EncodedKeyPair::generate(PkiKind::Mutual).unwrap();
+    let e = HybridSigner::new(&mutual.private).unwrap_err();
+    assert_eq!(
+      e.downcast_ref::<WrongKeyAlgorithm>(),
+      Some(&WrongKeyAlgorithm {
+        expected: KeyAlgorithm::Ed25519,
+        found: KeyAlgorithm::X25519,
+      }),
+      "{e:#}"
+    );
+    assert!(hybrid::sign(&mutual.private, b"request").is_err());
+
+    // Its key is the pin of what it signs.
+    let keys = EncodedKeyPair::generate(PkiKind::Signature).unwrap();
+    let signer = HybridSigner::new(&keys.private).unwrap();
+    assert_eq!(
+      signer.hybrid_public_key(),
+      keys.hybrid_public_key(PkiKind::Signature).unwrap()
+    );
+    assert_eq!(
+      HybridPublicKey::classical(keys.public.clone())
+        .check(&signer.hybrid_public_key()),
+      crate::pq::PinVerdict::MatchUnpinned
+    );
+  }
 }
