@@ -558,6 +558,21 @@ pub struct OidcConfig {
   #[serde(default)]
   #[serde(alias = "secret")]
   pub client_secret: String,
+  /// Authenticate to the provider with a client assertion
+  /// instead of a client secret (RFC 7523): the path of a file
+  /// on the app server containing a JWT the provider trusts as
+  /// proof of the client's identity (a federated credential).
+  ///
+  /// The file is read again on every login, as these tokens are
+  /// short lived and rotated in place, eg. the service account
+  /// token Kubernetes projects into a pod. With Azure (AKS)
+  /// Workload Identity, this is the path in the
+  /// `AZURE_FEDERATED_TOKEN_FILE` environment variable.
+  ///
+  /// When set, the client secret is not sent.
+  /// Cannot be set over the management api.
+  #[serde(default)]
+  pub client_assertion_file: String,
   /// Use the full email for usernames.
   /// Otherwise, the @address will be stripped,
   /// making usernames more concise.
@@ -640,6 +655,7 @@ impl std::fmt::Debug for OidcConfig {
       .field("redirect_host", &self.redirect_host)
       .field("client_id", &self.client_id)
       .field("client_secret", &empty_or_redacted(&self.client_secret))
+      .field("client_assertion_file", &self.client_assertion_file)
       .field("use_full_email", &self.use_full_email)
       .field("additional_audiences", &self.additional_audiences)
       .field("auto_redirect", &self.auto_redirect)
@@ -898,6 +914,7 @@ mod tests {
     assert!(config.redirect_host.is_empty());
     assert!(config.client_id.is_empty());
     assert!(config.client_secret.is_empty());
+    assert!(config.client_assertion_file.is_empty());
     assert!(!config.use_full_email);
     assert!(config.additional_audiences.is_empty());
     assert!(!config.auto_redirect);

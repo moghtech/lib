@@ -1266,6 +1266,29 @@ upgrade. 5.0 also renamed "api keys v2" to signing keys: the requests are
 `delete_signing_key` and `signing_key_timestamp_tolerance_ms` (were
 `*_api_key_v2*`).
 
+### Client assertions (OIDC without a client secret)
+
+An OIDC provider's `client_assertion_file` makes the server authenticate to the
+provider with a client assertion ([RFC 7523](https://datatracker.ietf.org/doc/html/rfc7523))
+instead of a client secret: when a login's code is redeemed, the token in the file is
+sent as `client_assertion` (`client_assertion_type`
+`urn:ietf:params:oauth:client-assertion-type:jwt-bearer`), next to the `client_id`.
+A configured client secret is not sent then.
+
+This is what federated credentials need, eg. Microsoft Entra ID with
+[AKS Workload Identity](https://learn.microsoft.com/en-us/azure/aks/workload-identity-overview):
+the app registration trusts the service account of the app's pod, and the file is the
+service account token Kubernetes projects into it (the path in `AZURE_FEDERATED_TOKEN_FILE`).
+No secret has to be created, stored or rotated.
+
+- The file is read on every login, as these tokens are short lived and rotated in
+  place. A file which is missing, empty or larger than 16 KiB fails the login as a
+  server error naming the path, before anything is sent to the provider.
+- It can only be set on [static providers](#implement-authimpl)
+  (`static_external_providers`). The management api refuses it: the file is read from
+  the server's filesystem and sent to the provider url, so an admin choosing both
+  could read any file the server can.
+
 ### Plain http urls
 
 The urls the server sends requests to may be plain `http://` (loopback setups and

@@ -148,6 +148,18 @@ fn validate_config(
         )
         .status_code(StatusCode::BAD_REQUEST)?;
       }
+      // The file is read from the server's filesystem and sent to
+      // the token endpoint the provider url points to. Over the
+      // api, an admin could read any file the server can
+      // (eg. its service account token) by pointing both at will.
+      if !config.client_assertion_file.trim().is_empty() {
+        return Err(
+          anyhow!(
+            "'client_assertion_file' cannot be set over the api, configure it on the app server"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
     }
     // Unlike OIDC (public clients using PKCE), these can't work
     // without a secret. Enabled, they would show a login
@@ -1081,6 +1093,65 @@ mod tests {
       panic!("not an OIDC provider");
     };
     assert_eq!(config.provider, "https://idp.example.com");
+  }
+
+  /// The file would be read from the server's filesystem and sent
+  /// to the provider url, both chosen by the caller.
+  #[tokio::test]
+  async fn test_client_assertion_file_cannot_be_set_over_the_api() {
+    let auth = TestAuth::default();
+    let with_file = || {
+      let ExternalLoginProviderConfig::Oidc(mut config) =
+        oidc_config("https://idp.example.com", "")
+      else {
+        panic!("not an OIDC provider");
+      };
+      config.client_assertion_file =
+        "/var/run/secrets/kubernetes.io/serviceaccount/token".into();
+      ExternalLoginProviderConfig::Oidc(config)
+    };
+
+    let err = create_provider(
+      &auth,
+      &ADMIN,
+      CreateExternalLoginProvider {
+        config: with_file(),
+        ..create_request("")
+      },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    let message = format!("{:#}", err.error);
+    assert!(message.contains("'client_assertion_file'"), "{message}");
+    assert!(auth.stored.lock().unwrap().is_empty());
+
+    let id = create_provider(
+      &auth,
+      &ADMIN,
+      CreateExternalLoginProvider {
+        config: oidc_config("https://idp.example.com", ""),
+        ..create_request("")
+      },
+    )
+    .await
+    .unwrap()
+    .provider
+    .id;
+    let err = update_provider(
+      &auth,
+      &ADMIN,
+      update_request(&id, with_file()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    let stored = auth.stored.lock().unwrap();
+    let ExternalLoginProviderConfig::Oidc(config) = &stored[0].config
+    else {
+      panic!("not an OIDC provider");
+    };
+    assert!(config.client_assertion_file.is_empty());
   }
 
   #[tokio::test]
