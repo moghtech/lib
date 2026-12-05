@@ -81,6 +81,17 @@ mod auth {
   modifiers(&AddSecurityHeaders),
   security(
     ("api-key" = [], "api-secret" = []),
+    // A request signed with both keys of a signing key, as clients
+    // sign by default.
+    (
+      "api-public-key" = [],
+      "api-pq-public-key" = [],
+      "api-host" = [],
+      "api-timestamp" = [],
+      "api-nonce" = [],
+      "api-signature" = []
+    ),
+    // One signed with the Ed25519 key alone.
     (
       "api-public-key" = [],
       "api-host" = [],
@@ -105,6 +116,10 @@ impl utoipa::Modify for AddSecurityHeaders {
       ("api-secret", header_security_scheme("X-Api-Secret")),
       // Signing key, see [crate::signature].
       ("api-public-key", header_security_scheme("X-Api-Public-Key")),
+      (
+        "api-pq-public-key",
+        header_security_scheme("X-Api-Pq-Public-Key"),
+      ),
       ("api-host", header_security_scheme("X-Api-Host")),
       ("api-timestamp", header_security_scheme("X-Api-Timestamp")),
       ("api-nonce", header_security_scheme("X-Api-Nonce")),
@@ -264,15 +279,37 @@ mod tests {
         assert!(schemes.contains_key(name), "{name}");
       }
     }
-    for (scheme, header) in [
+    let signed_request = [
       ("api-public-key", crate::signature::API_PUBLIC_KEY_HEADER),
+      (
+        "api-pq-public-key",
+        crate::signature::API_PQ_PUBLIC_KEY_HEADER,
+      ),
       ("api-host", crate::signature::API_HOST_HEADER),
       ("api-timestamp", crate::signature::API_TIMESTAMP_HEADER),
       ("api-nonce", crate::signature::API_NONCE_HEADER),
       ("api-signature", crate::signature::API_SIGNATURE_HEADER),
-    ] {
+    ];
+    for (scheme, header) in signed_request {
       let name = schemes[scheme]["name"].as_str().unwrap();
       assert!(name.eq_ignore_ascii_case(header), "{name}");
+    }
+    // Signed with both keys, or with the Ed25519 key alone.
+    for left_out in [None, Some("api-pq-public-key")] {
+      let headers = signed_request
+        .iter()
+        .filter(|(scheme, _)| Some(*scheme) != left_out)
+        .map(|(scheme, _)| {
+          (scheme.to_string(), serde_json::json!([]))
+        })
+        .collect::<serde_json::Map<_, _>>();
+      assert!(
+        spec["security"]
+          .as_array()
+          .unwrap()
+          .contains(&headers.into()),
+        "without {left_out:?}"
+      );
     }
   }
 

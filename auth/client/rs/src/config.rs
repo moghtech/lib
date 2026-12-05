@@ -23,9 +23,10 @@ pub fn empty_or_redacted(src: &str) -> String {
 ///
 /// A key is enrolled once the server keeps the fingerprint of its
 /// ML-DSA-65 key: from its registration (a public key given as
-/// `<public key>.<fingerprint>`), or from the first request it
-/// signed with both keys. Whatever this says, a request signed with
-/// another ML-DSA-65 key than the one kept for its key is refused.
+/// `<public key>.<fingerprint>`, or a key pair the server
+/// generates), or from the first request it signed with both keys.
+/// Whatever this says, a request signed with another ML-DSA-65 key
+/// than the one kept for its key is refused.
 #[typeshare]
 #[derive(
   Debug,

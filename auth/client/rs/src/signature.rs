@@ -120,6 +120,31 @@ pub const HYBRID_SIGNED_REQUEST_VERSION: &str =
 pub const POST_QUANTUM_SIGNATURE_REQUIRED: &str =
   "A post-quantum signature is required";
 
+/// How the error starts (`401`) which a server answers a request
+/// with whose post-quantum key ([API_PQ_PUBLIC_KEY_HEADER]) is not
+/// the one it keeps for the signing key. Either the key was
+/// registered with the fingerprint of another one, and has to be
+/// registered again, or somebody else who holds its Ed25519 private
+/// key enrolled it first, and it has to be replaced.
+pub const SIGNED_WITH_ANOTHER_POST_QUANTUM_KEY: &str =
+  "Signed with another post-quantum key";
+
+/// How the error starts (`401`) which a server answers a request
+/// with that is signed with both keys, by a key it keeps without its
+/// post-quantum key, where it only takes keys registered with it
+/// ([PostQuantumSignatures::Required][crate::config::PostQuantumSignatures::Required]).
+/// The client signs as it should: the key has to be registered
+/// again, with its fingerprint.
+pub const POST_QUANTUM_KEY_NOT_REGISTERED: &str =
+  "This key is registered without its post-quantum key";
+
+/// Part of the error (`401`, it starts otherwise) which a server
+/// answers a request with that has a signature of both keys but no
+/// [API_PQ_PUBLIC_KEY_HEADER]: something between the client and the
+/// server dropped the header, eg. a proxy with a limit on its size.
+pub const HYBRID_SIGNATURE_WITHOUT_KEY: &str =
+  "it is a hybrid signature, which comes with X-API-PQ-PUBLIC-KEY";
+
 /// How a request is signed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SignatureScheme {
@@ -865,6 +890,42 @@ mod tests {
     );
     // Every field is its own line.
     assert_eq!(request("GET", "/", b"").message().lines().count(), 7);
+  }
+
+  /// Clients recognize a refusal by these. The TypeScript client and
+  /// the clients of other languages have copies of their own, and
+  /// so do the clients and servers of other versions: a text which
+  /// changes is one they no longer recognize.
+  #[test]
+  fn test_refusal_texts_are_stable() {
+    for (text, stable) in [
+      (
+        SIGNED_FOR_ANOTHER_HOST,
+        "Signed for a host this server is not configured as",
+      ),
+      (
+        SIGNED_AT_ANOTHER_TIME,
+        "Signed at a time too far from the clock of this server",
+      ),
+      (
+        POST_QUANTUM_SIGNATURE_REQUIRED,
+        "A post-quantum signature is required",
+      ),
+      (
+        SIGNED_WITH_ANOTHER_POST_QUANTUM_KEY,
+        "Signed with another post-quantum key",
+      ),
+      (
+        POST_QUANTUM_KEY_NOT_REGISTERED,
+        "This key is registered without its post-quantum key",
+      ),
+      (
+        HYBRID_SIGNATURE_WITHOUT_KEY,
+        "it is a hybrid signature, which comes with X-API-PQ-PUBLIC-KEY",
+      ),
+    ] {
+      assert_eq!(text, stable);
+    }
   }
 
   /// What no server could accept is not signed: every field has one
