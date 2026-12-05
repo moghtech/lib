@@ -57,12 +57,7 @@
 //! line: two loader versions in one process would each initialize
 //! a device from the same `CICADA_*` environment and key file. A
 //! loader minor (`0.x`) bump ships as a minor release of this
-//! crate, a loader patch as a patch release, and the README names
-//! what each loader version brings. 5.1 carries cicada_loader 0.32:
-//! `keys=` with `+` between the names, the loader's types which
-//! grow are `#[non_exhaustive]` (match a `Loaded` variant with `..`,
-//! `Loaded` and `ExitOnChange` with a `_` arm), and the device signs
-//! its requests with a post-quantum key too.
+//! crate, a loader patch as a patch release.
 
 use std::{
   ffi::OsString,

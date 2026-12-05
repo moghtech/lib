@@ -637,9 +637,9 @@ dependencies = [
 
 [[package]]
 name = "cicada_client"
-version = "0.31.0"
+version = "0.31.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "534733af9e1dac03a1dad59a02e2bb321a7f2c431f0a314fbb7d5440f03e44df"
+checksum = "36174bb43a602de64a45b181bcd65c8f8939538da27edbf3d98796638bb0d3f5"
 dependencies = [
  "async_timing_util",
  "chrono",
@@ -668,9 +668,9 @@ dependencies = [
 
 [[package]]
 name = "cicada_loader"
-version = "0.31.0"
+version = "0.31.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29ac60373abb232392139decb7f5683c4f6170921a8ca9f56806c77b57ca565c"
+checksum = "8688f68e1bb55aba270bb8d0f6d21a6c13ebf692ec10508457f9bede362ba8e0"
 dependencies = [
  "anyhow",
  "cicada_client",
@@ -2130,15 +2130,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "itertools"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
-dependencies = [
- "either",
-]
-
-[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2579,7 +2570,7 @@ dependencies = [
 
 [[package]]
 name = "mogh_config"
-version = "5.1.0"
+version = "5.1.1"
 dependencies = [
  "cicada_loader",
  "colored",
@@ -2960,7 +2951,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hmac 0.12.1",
  "http",
- "itertools 0.14.0",
+ "itertools",
  "log",
  "oauth2",
  "p256",
@@ -3405,7 +3396,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.15.0",
+ "itertools",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
