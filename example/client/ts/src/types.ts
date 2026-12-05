@@ -81,8 +81,8 @@ export enum ApiKeyKind {
 	ApiKey = "ApiKey",
 	/**
 	 * A signing key: the request is signed with its private key
-	 * (`X-API-PUBLIC-KEY` / `X-API-HOST` / `X-API-TIMESTAMP` /
-	 * `X-API-NONCE` / `X-API-SIGNATURE`).
+	 * (`X-API-PUBLIC-KEY` / `X-API-PQ-PUBLIC-KEY` / `X-API-HOST` /
+	 * `X-API-TIMESTAMP` / `X-API-NONCE` / `X-API-SIGNATURE`).
 	 */
 	SigningKey = "SigningKey",
 }

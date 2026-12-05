@@ -720,6 +720,8 @@ async fn send_signed_answer(
   (res.status(), res.text().await.unwrap())
 }
 
+/// A signing key whose pair the server generates: enrolled from the
+/// start, with the post-quantum key of the private key it returns.
 async fn generated_signing_key(
   client: &ExampleClient,
   name: &str,
@@ -737,11 +739,34 @@ async fn generated_signing_key(
     .unwrap()
 }
 
+/// A signing key registered by its public key alone, as for a client
+/// which can't make the post-quantum signature: not enrolled, so its
+/// requests signed with the Ed25519 key alone are taken until its
+/// first one signed with both keys. Returns the private key.
+async fn unenrolled_signing_key(
+  client: &ExampleClient,
+  name: &str,
+) -> String {
+  let pair = client.execute(GenerateKeyPair {}).await.unwrap();
+  let res = client
+    .manage(CreateSigningKey {
+      name: name.into(),
+      expires: 0,
+      cidr_whitelist: Vec::new(),
+      public_key: pair.public_key,
+    })
+    .await
+    .unwrap();
+  assert!(res.private_key.is_none());
+  pair.private_key
+}
+
 #[tokio::test]
 async fn signature_is_bound_to_the_request_and_time() {
   let app = TestApp::spawn().await;
   let admin = app.sign_up("admin").await;
-  let private_key = generated_signing_key(&admin, "generated").await;
+  // Signs with the Ed25519 key alone.
+  let private_key = unenrolled_signing_key(&admin, "classical").await;
   let host = app.host();
 
   let now = || unix_timestamp_ms() as i64;
@@ -987,7 +1012,8 @@ async fn signature_is_accepted_for_extra_hosts() {
   })
   .await;
   let admin = app.sign_up("admin").await;
-  let private_key = generated_signing_key(&admin, "generated").await;
+  // Signs with the Ed25519 key alone.
+  let private_key = unenrolled_signing_key(&admin, "classical").await;
 
   let path = "/read/GetRequestInfo";
   let body = b"{}".to_vec();
@@ -1035,18 +1061,15 @@ async fn signature_is_accepted_for_extra_hosts() {
   }
 }
 
-/// The body of a signed request is read before it is authenticated,
-/// up to `AuthImpl::signed_request_body_limit` (2 MB by default): a
-/// larger one is refused before its signature is looked at, whether
-/// it is valid or not.
-/// A signing key is taken with the signature of its Ed25519 key
-/// alone until the first request it signs with both of its keys
-/// (which the client does), and is enrolled by that one: from then
-/// on its requests need the signature of that post-quantum key too.
-/// The Ed25519 key alone is refused and told why, so is whoever
-/// holds the Ed25519 private key and signs with a post-quantum key
-/// of their own. Neither refusal is a guess: they lock nobody out.
-/// The enrollment is stored: it holds after a restart.
+/// A signing key registered by its public key alone is taken with
+/// the signature of its Ed25519 key alone until the first request it
+/// signs with both of its keys (which the client does), and is
+/// enrolled by that one: from then on its requests need the
+/// signature of that post-quantum key too. The Ed25519 key alone is
+/// refused and told why, so is whoever holds the Ed25519 private key
+/// and signs with a post-quantum key of their own. Neither refusal
+/// is a guess: they lock nobody out. The enrollment is stored: it
+/// holds after a restart.
 #[tokio::test]
 async fn signing_key_is_enrolled_by_its_first_hybrid_request() {
   let mut app = TestApp::spawn_with(TestAppOptions {
@@ -1056,7 +1079,7 @@ async fn signing_key_is_enrolled_by_its_first_hybrid_request() {
   })
   .await;
   let admin = app.sign_up("admin").await;
-  let private_key = generated_signing_key(&admin, "generated").await;
+  let private_key = unenrolled_signing_key(&admin, "classical").await;
   let fingerprint = post_quantum_fingerprint(&private_key);
   let host = app.host();
   let path = "/read/GetRequestInfo";
@@ -1197,8 +1220,8 @@ async fn refused_signed_requests_enroll_no_signing_key() {
     .with_header("x-forwarded-for", "203.0.113.5")
     .unwrap();
   let keys = [
-    (READ, generated_signing_key(&outside, "read").await),
-    (MANAGE, generated_signing_key(&outside, "manage").await),
+    (READ, unenrolled_signing_key(&outside, "read").await),
+    (MANAGE, unenrolled_signing_key(&outside, "manage").await),
   ];
   outside
     .write(UpdateCidrWhitelist {
@@ -1237,7 +1260,7 @@ async fn refused_signed_requests_enroll_no_signing_key() {
   // management api everything but who they are.
   let disabled = app.sign_up("disabled").await;
   let disabled_id = get_user(&disabled).await.id;
-  let private_key = generated_signing_key(&disabled, "key").await;
+  let private_key = unenrolled_signing_key(&disabled, "key").await;
   let set_enabled = |enabled| {
     admin.write(UpdateUserAccess {
       user_id: disabled_id.clone(),
@@ -1266,7 +1289,7 @@ async fn refused_signed_requests_enroll_no_signing_key() {
   // alone, signed again for the same timestamp and nonce with a
   // post-quantum key.
   for path in [READ, MANAGE] {
-    let private_key = generated_signing_key(&admin, path).await;
+    let private_key = unenrolled_signing_key(&admin, path).await;
     let first = signed_headers(
       &private_key,
       &host,
@@ -1411,14 +1434,80 @@ async fn signing_key_registered_with_its_fingerprint_is_enrolled() {
   assert_eq!(status_of(res), StatusCode::UNAUTHORIZED);
 }
 
+/// A key pair the server generates is enrolled from the start too:
+/// stored with the fingerprint of the post-quantum key of the
+/// private key it returns, so its first request already needs both
+/// signatures, which the client makes. A client which signs with the
+/// Ed25519 key alone registers a public key of its own instead.
+#[tokio::test]
+async fn generated_signing_key_is_enrolled() {
+  let app = TestApp::spawn().await;
+  let admin = app.sign_up("admin").await;
+  let private_key = generated_signing_key(&admin, "generated").await;
+  assert_eq!(
+    enrolled_with(&admin, &private_key).await,
+    Some(post_quantum_fingerprint(&private_key))
+  );
+
+  let host = app.host();
+  let path = "/read/GetRequestInfo";
+  let body = b"{}".to_vec();
+  let (status, answer) = send_signed_answer(
+    &app,
+    path,
+    body.clone(),
+    signed_headers(
+      &private_key,
+      &host,
+      "POST",
+      path,
+      unix_timestamp_ms() as i64,
+      &body,
+    ),
+  )
+  .await;
+  assert_eq!(status, StatusCode::UNAUTHORIZED);
+  assert!(
+    answer.contains(POST_QUANTUM_SIGNATURE_REQUIRED),
+    "{answer}"
+  );
+  let info = signing_key_client(&admin, &private_key)
+    .read(GetRequestInfo {})
+    .await
+    .unwrap();
+  assert_eq!(info.auth_method, AuthMethod::PublicKey);
+  // Nobody else can enroll a post-quantum key of their own.
+  let (status, answer) = send_signed_answer(
+    &app,
+    path,
+    body.clone(),
+    headers_signed_with_another_post_quantum_key(
+      &private_key,
+      &host,
+      path,
+      &body,
+    ),
+  )
+  .await;
+  assert_eq!(status, StatusCode::UNAUTHORIZED);
+  assert!(
+    answer.contains("Signed with another post-quantum key"),
+    "{answer}"
+  );
+  assert_eq!(
+    enrolled_with(&admin, &private_key).await,
+    Some(post_quantum_fingerprint(&private_key))
+  );
+}
+
 /// `signing_key_post_quantum_signatures` says which requests are
 /// taken without the post-quantum signature. `optional`: every one,
 /// also of an enrolled key. `required`: none, and only of keys which
 /// were registered with their post-quantum key: a generated key is
-/// stored with its fingerprint, a public key without one is refused,
-/// and a key stored without one before is refused whatever it signs
-/// with (nothing says the post-quantum key of its first such request
-/// is its owner's).
+/// stored with its fingerprint (as under every policy), a public key
+/// without one is refused, and a key stored without one before is
+/// refused whatever it signs with (nothing says the post-quantum key
+/// of its first such request is its owner's).
 #[tokio::test]
 async fn post_quantum_signatures_follow_the_config() {
   let mut app = TestApp::spawn_with(TestAppOptions {
@@ -1456,7 +1545,8 @@ async fn post_quantum_signatures_follow_the_config() {
 
   // Optional: a key is enrolled by its first request signed with
   // both keys, and still taken with the Ed25519 key alone.
-  let enrolled = generated_signing_key(&admin, "enrolled").await;
+  let enrolled = unenrolled_signing_key(&admin, "enrolled").await;
+  assert_eq!(enrolled_with(&admin, &enrolled).await, None);
   assert_eq!(
     send_signed(&app, path, body.clone(), hybrid(&enrolled)).await,
     StatusCode::OK
@@ -1484,12 +1574,30 @@ async fn post_quantum_signatures_follow_the_config() {
     StatusCode::UNAUTHORIZED
   );
   // A key which never signed with both.
-  let classical = generated_signing_key(&admin, "classical").await;
+  let classical = unenrolled_signing_key(&admin, "classical").await;
   assert_eq!(
     send_signed(&app, path, body.clone(), ed25519(&classical)).await,
     StatusCode::OK
   );
   assert_eq!(enrolled_with(&admin, &classical).await, None);
+  // A generated key is enrolled from the start here too, and its
+  // Ed25519 signature alone is taken.
+  let generated_optional =
+    generated_signing_key(&admin, "generated-optional").await;
+  assert_eq!(
+    enrolled_with(&admin, &generated_optional).await,
+    Some(post_quantum_fingerprint(&generated_optional))
+  );
+  assert_eq!(
+    send_signed(
+      &app,
+      path,
+      body.clone(),
+      ed25519(&generated_optional)
+    )
+    .await,
+    StatusCode::OK
+  );
 
   // Required.
   app
@@ -1554,23 +1662,31 @@ async fn post_quantum_signatures_follow_the_config() {
     StatusCode::OK
   );
   // A generated key is stored with the fingerprint of its own
-  // post-quantum key.
+  // post-quantum key. So was the one generated under `optional`,
+  // which signs on with both keys.
   let generated = generated_signing_key(&admin, "generated").await;
   assert_eq!(
     enrolled_with(&admin, &generated).await,
     Some(post_quantum_fingerprint(&generated))
   );
-  signing_key_client(&admin, &generated)
-    .read(GetRequestInfo {})
-    .await
-    .unwrap();
+  for private_key in [&generated, &generated_optional] {
+    signing_key_client(&admin, private_key)
+      .read(GetRequestInfo {})
+      .await
+      .unwrap();
+  }
 }
 
+/// The body of a signed request is read before it is authenticated,
+/// up to `AuthImpl::signed_request_body_limit` (2 MB by default): a
+/// larger one is refused before its signature is looked at, whether
+/// it is valid or not.
 #[tokio::test]
 async fn signed_request_body_is_limited() {
   let app = TestApp::spawn().await;
   let admin = app.sign_up("admin").await;
-  let private_key = generated_signing_key(&admin, "generated").await;
+  // Signs with the Ed25519 key alone.
+  let private_key = unenrolled_signing_key(&admin, "classical").await;
   let host = app.host();
 
   let path = "/read/GetRequestInfo";
@@ -1617,7 +1733,8 @@ async fn signed_request_body_is_limited() {
 async fn signature_headers_cannot_carry_another_body() {
   let app = TestApp::spawn().await;
   let admin = app.sign_up("admin").await;
-  let private_key = generated_signing_key(&admin, "terraform").await;
+  // Signs with the Ed25519 key alone.
+  let private_key = unenrolled_signing_key(&admin, "terraform").await;
   let host = app.host();
 
   // The admin key runs a harmless request on the route which takes
@@ -1732,7 +1849,8 @@ async fn signature_works_over_http2() {
 async fn signed_request_is_accepted_once_on_every_api() {
   let app = TestApp::spawn().await;
   let admin = app.sign_up("admin").await;
-  let private_key = generated_signing_key(&admin, "replayed").await;
+  // Signs with the Ed25519 key alone.
+  let private_key = unenrolled_signing_key(&admin, "replayed").await;
   let host = app.host();
   let sign = |path: &str, body: &[u8]| {
     signed_headers(

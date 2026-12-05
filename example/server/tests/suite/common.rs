@@ -2,9 +2,11 @@
 //! with its own port, database and config for every test.
 
 use std::{
+  collections::BTreeSet,
   net::TcpListener,
   path::PathBuf,
   process::{Child, Command, Stdio},
+  sync::Mutex,
   time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -78,12 +80,21 @@ impl Drop for TestApp {
   }
 }
 
+/// A port nothing listens at. Each one is given out once: of two apps
+/// with the same port, the first to bind it would serve both tests
+/// (it answers the other one's [TestApp::wait_until_ready] as well).
 fn free_port() -> u16 {
-  TcpListener::bind("127.0.0.1:0")
-    .unwrap()
-    .local_addr()
-    .unwrap()
-    .port()
+  static GIVEN: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+  loop {
+    let port = TcpListener::bind("127.0.0.1:0")
+      .unwrap()
+      .local_addr()
+      .unwrap()
+      .port();
+    if GIVEN.lock().unwrap().insert(port) {
+      return port;
+    }
+  }
 }
 
 fn spawn_server(
@@ -204,8 +215,9 @@ impl TestApp {
       env: options.env,
       child,
     };
-    // The port was free when it was picked, but tests running in
-    // parallel can pick the same one before the server binds it.
+    // The port was free when it was picked, but something else can
+    // get it before the server binds it (eg. the identity provider
+    // of another test).
     for _ in 0..5 {
       match app.wait_until_ready().await {
         Ok(()) => return app,

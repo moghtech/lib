@@ -47,8 +47,9 @@ pub enum ClientAuth {
   /// `X-API-KEY` / `X-API-SECRET`
   ApiKey { key: String, secret: String },
   /// A signing key: the request is signed with its private key for
-  /// the host of the server (`X-API-PUBLIC-KEY` / `X-API-HOST` /
-  /// `X-API-TIMESTAMP` / `X-API-NONCE` / `X-API-SIGNATURE`).
+  /// the host of the server (`X-API-PUBLIC-KEY` /
+  /// `X-API-PQ-PUBLIC-KEY` / `X-API-HOST` / `X-API-TIMESTAMP` /
+  /// `X-API-NONCE` / `X-API-SIGNATURE`).
   PrivateKey { private_key: String },
 }
 

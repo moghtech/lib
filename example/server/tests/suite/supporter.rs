@@ -72,6 +72,34 @@ fn other_instance_key() -> String {
   )
 }
 
+/// Asks the server to set `key`, which it refuses for `reason`. What
+/// a refused key leaves behind, in the answer and in the log, is that
+/// reason and never the key: its third part is the instance private
+/// key, the only secret in it.
+async fn assert_refused(
+  app: &TestApp,
+  admin: &ExampleClient,
+  key: String,
+  reason: &str,
+) {
+  let secret = key.split('.').nth(2).unwrap().to_string();
+  let Err(e) = admin.supporter_write(SetSupporterKey { key }).await
+  else {
+    panic!("A key was accepted: {reason}");
+  };
+  assert_eq!(
+    example_client::error_status(&e),
+    Some(StatusCode::BAD_REQUEST),
+    "{reason}"
+  );
+  let text = format!("{e:#}");
+  assert!(text.contains("Invalid supporter key"), "{text}");
+  assert!(text.contains(reason), "{text}");
+  assert!(!text.contains(&secret), "{text}");
+  let logs = app.logs();
+  assert!(!logs.contains(&secret), "{logs}");
+}
+
 async fn spawn_with_key() -> TestApp {
   TestApp::spawn_with(TestAppOptions {
     config: json!({ "supporter_key": wrapped_key() }),
@@ -172,7 +200,7 @@ async fn without_a_key_the_response_is_null() {
   assert_eq!(status_of(res), StatusCode::FORBIDDEN);
   assert_eq!(signed_key(&user).await, None);
   assert!(
-    app.logs().contains("No supporter key configured"),
+    app.logs().contains("No supporter key in use"),
     "{}",
     app.logs()
   );
@@ -488,6 +516,15 @@ async fn admins_set_and_remove_the_key() {
   }
   let logs = app.logs();
   assert!(logs.contains("Supporter key set by admin"), "{logs}");
+  // The restart names the key it loaded as the stored one: this app
+  // has no config key, where an operator would look in vain.
+  assert!(
+    logs.contains(
+      "Supporter key stored for Acme Corp (organization), covers releases up to 2027-09-30, post-quantum signature verified"
+    ),
+    "{logs}"
+  );
+  assert!(!logs.contains("Supporter key configured"), "{logs}");
   assert!(!logs.contains(secret), "{logs}");
 
   // Removed: no key again, for everyone, also after a restart.
@@ -558,24 +595,7 @@ async fn a_key_without_a_post_quantum_signature_is_refused() {
   // Over the api it is refused with the reason, like every key
   // which does not verify, and nothing is stored.
   let refused = |key: String, reason: &'static str| {
-    let admin = &admin;
-    async move {
-      let secret = key.split('.').nth(2).unwrap().to_string();
-      let Err(e) =
-        admin.supporter_write(SetSupporterKey { key }).await
-      else {
-        panic!("A key was accepted: {reason}");
-      };
-      assert_eq!(
-        example_client::error_status(&e),
-        Some(StatusCode::BAD_REQUEST),
-        "{reason}"
-      );
-      let text = format!("{e:#}");
-      assert!(text.contains("Invalid supporter key"), "{text}");
-      assert!(text.contains(reason), "{text}");
-      assert!(!text.contains(&secret), "{text}");
-    }
+    assert_refused(&app, &admin, key, reason)
   };
   refused(fixture::KEY.into(), "no post-quantum signature").await;
   refused(
@@ -704,20 +724,8 @@ async fn only_a_key_which_verifies_is_set_served_and_branded() {
       .await
   };
   // What a refused key leaves behind: the reason, never the key.
-  let refused = |key: String, reason: &'static str| async move {
-    let secret = key.rsplit('.').next().unwrap().to_string();
-    let Err(e) = try_set(key).await else {
-      panic!("A key was accepted: {reason}");
-    };
-    assert_eq!(
-      example_client::error_status(&e),
-      Some(StatusCode::BAD_REQUEST),
-      "{reason}"
-    );
-    let text = format!("{e:#}");
-    assert!(text.contains("Invalid supporter key"), "{text}");
-    assert!(text.contains(reason), "{text}");
-    assert!(!text.contains(&secret), "{text}");
+  let refused = |key: String, reason: &'static str| {
+    assert_refused(&app, &admin, key, reason)
   };
 
   // A key which does not verify is refused with the reason, like one
@@ -769,7 +777,6 @@ async fn only_a_key_which_verifies_is_set_served_and_branded() {
   assert_eq!(still.supporter.unwrap().tier, Tier::Sponsor);
   assert_eq!(still.problem, None);
   assert_eq!(comparable(signed_key(&user).await), served);
-  assert!(!app.logs().contains(instance_private_key()));
 
   // It is verified again at startup.
   let mut app = app;
