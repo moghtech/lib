@@ -254,7 +254,10 @@ const NO_ML_DSA = `The WebCrypto of this runtime has no ML-DSA-65, which the pos
  * `~/`, a `.key` / `.pem` ending) is refused: it is no key, and taken
  * as raw bytes the path would be the key. A key of another algorithm
  * (an X25519 key), the all zero seed, and an empty value are refused.
- * The errors name the accepted forms, never the value.
+ * The errors name the accepted forms, never the value. A value which
+ * is no string (in plain javascript: a `Buffer`, as a key file read
+ * without an encoding gives) rejects with a `TypeError` saying to pass
+ * the text.
  *
  * Where the runtime's WebCrypto has ML-DSA-65
  * (`postQuantumSignaturesSupported`), the ML-DSA-65 key of the private
@@ -938,6 +941,10 @@ export function requestSigner(
     scheme?: SignatureScheme | undefined;
   },
 ): RequestSigner {
+  // The requests await `keys`, and reject with the reason a key doesn't
+  // parse. Nobody else has to: until the first of them the rejection
+  // would be an unhandled one, which ends a node process.
+  Promise.resolve(keys).catch(() => {});
   const addressText = options?.address?.trim();
   const address = addressText ? signerAddress(addressText) : undefined;
   const fixedHost = options?.host ?? address?.host;
@@ -1037,7 +1044,10 @@ function signerAddress(address: string): {
  * exactly 32 bytes.
  */
 function parseSeed(privateKey: string, inline: boolean): Uint8Array {
-  const trimmed = privateKey.trim();
+  checkKeyText(privateKey);
+  // There may be none at all, which the type can't keep out of plain
+  // javascript: an environment variable which isn't set.
+  const trimmed = privateKey?.trim();
   if (!trimmed) throw new Error("Private key is empty");
   // pem rfc7468 (openssl)
   if (trimmed.startsWith("-----BEGIN")) {
@@ -1078,6 +1088,29 @@ function parseSeed(privateKey: string, inline: boolean): Uint8Array {
     );
   }
   return seedOfDer(der, inline);
+}
+
+/**
+ * Refuses a private key which is no string, which the type can't keep
+ * out of plain javascript, saying what to pass. Most likely bytes: a
+ * key file read without an encoding (a `Buffer`), on which `trim`
+ * would fail with a reason that tells nothing. They are not decoded
+ * here: their encoding is for whoever read them to know. None at all
+ * (`undefined`, `null`) passes: it is an empty key, which
+ * `signingKeys` refuses as such and which reads like no path
+ * (`looksLikeAPath`).
+ */
+function checkKeyText(privateKey: unknown): void {
+  if (typeof privateKey === "string" || privateKey == null) return;
+  const given =
+    ArrayBuffer.isView(privateKey) || privateKey instanceof ArrayBuffer
+      ? 'bytes: read the key file as text, eg. readFileSync(path, "utf8")'
+      : typeof privateKey === "object"
+        ? "an object"
+        : `a ${typeof privateKey}`;
+  throw new TypeError(
+    `The private key must be a string (pkcs8 pem, base64 der, or a raw key), not ${given}`,
+  );
 }
 
 /** The base64 body of a pem, decoded. */
@@ -1201,9 +1234,18 @@ function readTlv(
  * refused as a key: `file:` specs, relative paths, Windows drives, a
  * key file's ending, and an absolute path which doesn't read as random
  * base64 (as a raw key's length of it does, bar one in thousands).
+ *
+ * A value which is no string (in plain javascript: a `Buffer`, as a
+ * key file read without an encoding gives) throws the `TypeError` of
+ * `signingKeys`, saying to pass the text: bytes are no text which
+ * reads like a path or not, and `false` would send them on to where
+ * they fail later with less of a reason. None at all (`undefined`,
+ * `null`) is an empty key, as `signingKeys` takes it: no path.
  */
 export function looksLikeAPath(privateKey: string): boolean {
-  const spec = privateKey.trim();
+  checkKeyText(privateKey);
+  // An environment variable which isn't set, in plain javascript.
+  const spec = (privateKey ?? "").trim();
   const prefix = spec.slice(0, 5).toLowerCase() === "file:";
   const relative = ["./", "../", "~/", ".\\", "..\\", "~\\"].some((start) =>
     spec.startsWith(start),

@@ -591,6 +591,56 @@ describe("private key forms", () => {
         assert.ok(!e.message.includes(value.trim()), e.message);
       }
     }
+    // Not there at all, which the types can't keep out of plain
+    // javascript: an environment variable which isn't set.
+    for (const missing of [undefined, null]) {
+      const e = await rejection(signingKeys(missing));
+      assert.match(e.message, /Private key is empty/, String(missing));
+    }
+  });
+
+  it("refuses a key which is no string, saying to pass its text", async () => {
+    // A key file read without an encoding, in plain javascript: the
+    // Buffer `readFileSync(path)` gives.
+    const file = pem("PRIVATE KEY", der);
+    for (const bytes of [
+      Buffer.from(file),
+      new TextEncoder().encode(file),
+      new TextEncoder().encode(file).buffer,
+      new DataView(new TextEncoder().encode(VECTOR_PRIVATE).buffer),
+    ]) {
+      const e = await rejection(signingKeys(bytes));
+      assert.ok(e instanceof TypeError, String(e));
+      assert.equal(
+        e.message,
+        'The private key must be a string (pkcs8 pem, base64 der, or a raw key), not bytes: read the key file as text, eg. readFileSync(path, "utf8")',
+      );
+    }
+    for (const [value, given] of [
+      [42, "a number"],
+      [true, "a boolean"],
+      [{ privateKey: VECTOR_PRIVATE }, "an object"],
+      [[VECTOR_PRIVATE], "an object"],
+    ]) {
+      const e = await rejection(signingKeys(value));
+      assert.ok(e instanceof TypeError, String(e));
+      assert.match(e.message, new RegExp(`, not ${given}$`));
+      assert.ok(!e.message.includes(VECTOR_PRIVATE), e.message);
+    }
+    // The same file read as text is taken.
+    assert.equal(
+      (await signingKeys(Buffer.from(file).toString("utf8"))).publicKey,
+      VECTOR_PUBLIC,
+    );
+    // A signer of such a key rejects each request with the reason.
+    await assert.rejects(
+      requestSigner(signingKeys(Buffer.from(file)))({
+        method: "POST",
+        url: "https://example.com/read",
+        body: "{}",
+      }),
+      { name: "TypeError", message: /readFileSync\(path, "utf8"\)/ },
+    );
   });
 
   it("tells a path from a raw key", () => {
@@ -617,6 +667,46 @@ describe("private key forms", () => {
     ]) {
       assert.ok(!looksLikeAPath(key), key);
     }
+  });
+
+  it("refuses to tell a path of a value which is no string, as signingKeys does", () => {
+    // In plain javascript: the Buffer of a file read without an
+    // encoding. Thrown at once, with the reason signingKeys gives.
+    const path = "file:/etc/keys/device.key";
+    for (const bytes of [
+      Buffer.from(path),
+      new TextEncoder().encode(path),
+      new TextEncoder().encode(path).buffer,
+      new DataView(new TextEncoder().encode(path).buffer),
+    ]) {
+      assert.throws(() => looksLikeAPath(bytes), {
+        name: "TypeError",
+        message:
+          'The private key must be a string (pkcs8 pem, base64 der, or a raw key), not bytes: read the key file as text, eg. readFileSync(path, "utf8")',
+      });
+    }
+    for (const [value, given] of [
+      [42, "a number"],
+      [true, "a boolean"],
+      [{ toString: () => path }, "an object"],
+      [[path], "an object"],
+    ]) {
+      assert.throws(
+        () => looksLikeAPath(value),
+        (e) => {
+          assert.ok(e instanceof TypeError, String(e));
+          assert.match(e.message, new RegExp(`, not ${given}$`));
+          assert.ok(!e.message.includes(path), e.message);
+          return true;
+        },
+      );
+    }
+    // None at all is an empty key, as signingKeys takes it: no path.
+    assert.equal(looksLikeAPath(undefined), false);
+    assert.equal(looksLikeAPath(null), false);
+    assert.equal(looksLikeAPath(""), false);
+    // The same path as text is told.
+    assert.equal(looksLikeAPath(Buffer.from(path).toString("utf8")), true);
   });
 
   it("generates a pair the signer takes", async () => {
@@ -1087,6 +1177,37 @@ describe("signed request headers", () => {
         sign({ method: "POST", url: "https://example.com/read", body: "{}" }),
         /32 characters or less, or pkcs8/,
       );
+    }
+  });
+
+  it("leaves a key which doesn't parse to the requests it signs", async () => {
+    // Nobody awaits the key before the first request: until then its
+    // rejection would be an unhandled one, which ends a process.
+    const unhandled = [];
+    const record = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", record);
+    try {
+      const keys = signingKeys("file:/etc/key");
+      const sign = requestSigner(keys);
+      // Also where there will be no request: an address it refuses.
+      assert.throws(
+        () =>
+          requestSigner(signingKeys("file:/etc/key"), {
+            address: "https://user:password@example.com",
+          }),
+        /credentials/,
+      );
+      // Node tells of unhandled rejections before the next immediate.
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(unhandled, []);
+      // The request still rejects, and so does the caller's own promise.
+      await assert.rejects(
+        sign({ method: "POST", url: "https://example.com/read" }),
+        /looks like a file path/,
+      );
+      await assert.rejects(keys, /looks like a file path/);
+    } finally {
+      process.off("unhandledRejection", record);
     }
   });
 });

@@ -531,7 +531,7 @@ async function signatureSchemeHint(
       // Unknown: the hint names both causes.
     }
     if (supported === false) {
-      return `This client signed with the Ed25519 key alone: the WebCrypto of this runtime has no ML-DSA-65, which the signature of both keys needs. Send the requests of this key from a runtime which has it (${ML_DSA_RUNTIMES}), where mogh_auth_client signs with both keys by default`;
+      return `This client signed with the Ed25519 key alone: the WebCrypto of this runtime has no ML-DSA-65, which the signature of both keys needs. Send the requests of this key from a runtime which has it (${ML_DSA_RUNTIMES}), where mogh_auth_client signs with both keys by default, or give this client a signing key of its own which is not enrolled (where the server takes those)`;
     }
     return 'This client signed with the Ed25519 key alone: its signer is set to (scheme "ed25519"), or its keys have no ML-DSA-65 key. Sign with both keys: keys from signingKeys, and no scheme (or "hybrid")';
   }

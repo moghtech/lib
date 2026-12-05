@@ -139,10 +139,17 @@ alike, as far as each has the algorithms (see
 [Post-quantum signatures](#post-quantum-signatures)).
 
 ```ts
-import { fetchSignedJson, requestSigner, signingKeys } from "mogh_auth_client";
+import {
+  MoghAuthClient,
+  fetchSignedJson,
+  requestSigner,
+  signingKeys,
+} from "mogh_auth_client";
 
+const privateKey = process.env.SIGNING_KEY;
+if (!privateKey) throw new Error("SIGNING_KEY is not set");
 // Parsed once: pkcs8 pem or base64 der, or a raw key of 32 bytes.
-const keys = signingKeys(process.env.SIGNING_KEY);
+const keys = signingKeys(privateKey);
 const sign = requestSigner(keys, { address: url });
 const notes = await fetchSignedJson<Note[]>(`${url}/read/ListNotes`, {
   method: "POST",
@@ -161,8 +168,11 @@ const auth = MoghAuthClient(`${url}/auth`, { sign });
   value of 32 characters or fewer is the seed itself, zero padded).
   `inline: true`, for a key a person writes down, refuses a raw value
   shorter than 32 bytes. A value reading like the path of a key file is
-  refused, as is a key of another algorithm. `generateSigningKey()`
-  makes a new pair.
+  refused, as is a key of another algorithm. The key is a string:
+  anything else (in plain javascript, the `Buffer` of a key file read
+  without an encoding) rejects with a `TypeError` saying to read it as
+  text (`readFileSync(path, "utf8")`). `generateSigningKey()` makes a
+  new pair.
 - `requestSigner(keys, { address, host, headers, scheme })` signs each
   request for the host of its url and its path and query, as they are
   sent, with both keys where it can (`scheme`, see
@@ -249,9 +259,9 @@ policy, `Types.PostQuantumSignatures.Enrolled`, see the server's README).
   refusals which are about the scheme: a request signed with the Ed25519
   key alone which the server refuses (`401`,
   `POST_QUANTUM_SIGNATURE_REQUIRED`: the key is enrolled, or the server
-  takes nothing else) says why this client signed that way and where
-  it can sign with both, and a request signed with both keys which an
-  old server refuses points at `scheme: "ed25519"`. The server's `error`
+  takes nothing else) says why this client signed that way and what to
+  do about it (below), and a request signed with both keys which an old
+  server refuses points at `scheme: "ed25519"`. The server's `error`
   stays as it is.
 - A key used from several clients: the first request any of them signs
   with both keys enrolls it, and from then on every client has to sign
@@ -269,6 +279,13 @@ policy, `Types.PostQuantumSignatures.Enrolled`, see the server's README).
   `postQuantumFingerprint`) where the runtime has ML-DSA-65. Only the
   holder of the private key can tell the fingerprint: print it where
   the key is.
+- A key pair the server generates (`CreateSigningKey` without a
+  `public_key`, mogh_auth 12.1 or later) is enrolled from the start.
+  For a client without ML-DSA-65, make the pair with
+  `generateSigningKey()` and register its `publicKey` alone: the key
+  is then taken with the Ed25519 signature alone until its first
+  request signed with both keys (not where the server's policy is
+  `required`).
 
 ## Login tokens
 

@@ -148,6 +148,11 @@ describe("a runtime without ML-DSA-65", () => {
     assert.equal(e.result.error, refused.error);
     assert.match(e.result.trace[0], /has no ML-DSA-65/);
     assert.match(e.result.trace[0], /Node\.js 24\.7 or later/);
+    // And what to do where the runtime stays.
+    assert.match(
+      e.result.trace[0],
+      /a signing key of its own which is not enrolled/,
+    );
     assert.deepEqual(e.result.trace.slice(1), refused.trace);
     // Sent once: nothing is sent again with another scheme.
     assert.equal(sent.length, 1);
