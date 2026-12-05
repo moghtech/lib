@@ -1,7 +1,8 @@
 use std::{
+  collections::{HashMap, hash_map::Entry},
   net::IpAddr,
-  sync::Arc,
-  time::{SystemTime, UNIX_EPOCH},
+  sync::{Arc, LazyLock, Mutex},
+  time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context as _, anyhow};
@@ -24,9 +25,11 @@ use mogh_auth_client::{
   signature::{
     API_HOST_HEADER, API_NONCE_HEADER, API_PQ_PUBLIC_KEY_HEADER,
     API_PUBLIC_KEY_HEADER, API_SIGNATURE_HEADER,
-    API_TIMESTAMP_HEADER, POST_QUANTUM_SIGNATURE_REQUIRED,
-    SIGNED_AT_ANOTHER_TIME, SIGNED_FOR_ANOTHER_HOST, SignedRequest,
-    authorization_jwt, url_host, valid_host, valid_nonce,
+    API_TIMESTAMP_HEADER, HYBRID_SIGNATURE_WITHOUT_KEY,
+    POST_QUANTUM_SIGNATURE_REQUIRED, SIGNED_AT_ANOTHER_TIME,
+    SIGNED_FOR_ANOTHER_HOST, SIGNED_WITH_ANOTHER_POST_QUANTUM_KEY,
+    SignedRequest, authorization_jwt, url_host, valid_host,
+    valid_nonce,
   },
 };
 use mogh_error::{AddStatusCode, AddStatusCodeError as _};
@@ -44,6 +47,8 @@ use crate::{
   user::{AuthUserImpl, BoxAuthUser},
 };
 
+// Where 12.0 had it.
+pub use mogh_auth_client::signature::POST_QUANTUM_KEY_NOT_REGISTERED;
 pub use mogh_request_ip::cidr::check_cidr_whitelist;
 
 const API_KEY_HEADER: &str = "x-api-key";
@@ -265,27 +270,151 @@ async fn enroll_signing_key<I: AuthImpl>(
     Some(&fingerprint),
   )
   .inspect_err(|_| {
-    warn_post_quantum_refusal(&public_key, Some(&fingerprint))
+    warn_post_quantum_refusal(
+      "signing key",
+      &public_key,
+      Some(&fingerprint),
+    )
   })
   .map(|_| ())
 }
 
-/// Logs a request whose Ed25519 signature verified, refused for the
-/// post-quantum key its signing key is enrolled with: signed with
-/// another one (`proved`), or with none. Somebody else may hold the
-/// Ed25519 private key, and nothing else shows it.
-pub(crate) fn warn_post_quantum_refusal(
+/// Logs a warning for a request of an enrolled credential which
+/// [check_post_quantum_pin] refused: its Ed25519 signature verified,
+/// but it is signed with another post-quantum key than the one the
+/// credential is enrolled with (`proved`: [SignedBy::post_quantum],
+/// as the comparison took it), or with none. Somebody else may hold
+/// the Ed25519 private key, and nothing else shows it: the refusal
+/// doesn't count against the rate limiter.
+///
+/// The default [AuthImpl::get_signing_key] logs it for signing keys.
+/// An app which compares the keys itself calls it for each of its
+/// credentials which sign requests, `kind` being what it calls them
+/// (eg. `device key`). Not for one which is not enrolled: that is
+/// refused for itself ([PostQuantumSignatures::Required]), not for
+/// what the request is signed with.
+///
+/// ```ignore
+/// let enroll = check_post_quantum_pin(policy, pinned, proved)
+///   .inspect_err(|_| {
+///     if pinned.is_some() {
+///       warn_post_quantum_refusal("device key", public_key, proved);
+///     }
+///   })?;
+/// ```
+///
+/// The holder of the Ed25519 private key can repeat the request at
+/// will, and the refusals are not counted. So the same warning (the
+/// credential, signed with another post-quantum key or with none) is
+/// logged once in ten minutes, and the next one after that tells how
+/// many were left out in between: `... | 1200 more since the last
+/// line, not logged`.
+pub fn warn_post_quantum_refusal(
+  kind: &str,
   public_key: &str,
   proved: Option<&str>,
 ) {
+  static LOGGED: LazyLock<Mutex<LoggedRefusals>> =
+    LazyLock::new(Default::default);
+  warn_post_quantum_refusal_at(
+    &LOGGED,
+    kind,
+    public_key,
+    proved,
+    Instant::now(),
+  );
+}
+
+/// [warn_post_quantum_refusal] at `now`, after the refusals `logged`.
+fn warn_post_quantum_refusal_at(
+  logged: &Mutex<LoggedRefusals>,
+  kind: &str,
+  public_key: &str,
+  proved: Option<&str>,
+  now: Instant,
+) {
+  let Some(left_out) = logged
+    .lock()
+    .unwrap_or_else(|e| e.into_inner())
+    .log(kind, public_key, proved.is_some(), now)
+  else {
+    return;
+  };
   let signed_with = match proved {
     Some(_) => "another post-quantum key",
     None => "the Ed25519 key alone",
   };
-  warn!(
-    public_key,
-    "Request of an enrolled signing key refused: signed with {signed_with}"
-  );
+  if left_out == 0 {
+    warn!(
+      public_key,
+      "Request of an enrolled {kind} refused: signed with {signed_with}"
+    );
+  } else {
+    warn!(
+      public_key,
+      "Request of an enrolled {kind} refused: signed with {signed_with} | {left_out} more since the last line, not logged"
+    );
+  }
+}
+
+/// The warnings [warn_post_quantum_refusal] logged, by what the
+/// credential is, its public key, and whether the request had a
+/// post-quantum key (another one): when the last line was written,
+/// and how many of the same refusals were left out since. There are
+/// no more than two for an enrolled credential. One is forgotten ten
+/// minutes after its line, unless refusals were left out: then the
+/// next line tells their number, however late it comes.
+#[derive(Default)]
+struct LoggedRefusals(HashMap<(String, String, bool), LoggedRefusal>);
+
+/// A line of [LoggedRefusals].
+struct LoggedRefusal {
+  at: Instant,
+  /// The same refusals since, which got no line.
+  left_out: u64,
+}
+
+impl LoggedRefusals {
+  const LOGGED_AGAIN_AFTER: Duration = Duration::from_secs(10 * 60);
+
+  /// Whether the refusal is to be logged, and that it is: `Some`,
+  /// with the number of the same refusals left out since the last
+  /// line. `None` for one within ten minutes of that line, which is
+  /// counted instead.
+  fn log(
+    &mut self,
+    kind: &str,
+    public_key: &str,
+    another_key: bool,
+    now: Instant,
+  ) -> Option<u64> {
+    let recent = |logged: &LoggedRefusal| {
+      now.duration_since(logged.at) < Self::LOGGED_AGAIN_AFTER
+    };
+    self
+      .0
+      .retain(|_, logged| recent(logged) || logged.left_out > 0);
+    let refusal =
+      (kind.to_string(), public_key.to_string(), another_key);
+    let line = LoggedRefusal {
+      at: now,
+      left_out: 0,
+    };
+    match self.0.entry(refusal) {
+      Entry::Vacant(entry) => {
+        entry.insert(line);
+        Some(0)
+      }
+      Entry::Occupied(mut entry) => {
+        let logged = entry.get_mut();
+        if recent(logged) {
+          logged.left_out = logged.left_out.saturating_add(1);
+          return None;
+        }
+        Some(std::mem::replace(logged, line).left_out)
+      }
+    }
+  }
 }
 
 /// Reads the body of a request signed with a signing key (it carries
@@ -932,13 +1061,12 @@ fn check_signed_request<'a, I: AuthImpl>(
       if !mogh_pki::signature::well_formed(signature) {
         // A hybrid signature whose key got lost on the way (a proxy
         // which drops the header) is told so.
-        let hint = if mogh_pki::signature::hybrid::well_formed(
-          signature,
-        ) {
-          ": it is a hybrid signature, which comes with X-API-PQ-PUBLIC-KEY"
-        } else {
-          ""
-        };
+        let hint =
+          if mogh_pki::signature::hybrid::well_formed(signature) {
+            format!(": {HYBRID_SIGNATURE_WITHOUT_KEY}")
+          } else {
+            String::new()
+          };
         return Err(
           anyhow!(
             "X-API-SIGNATURE is not a signature (64 bytes, base64){hint}"
@@ -1775,6 +1903,8 @@ pub fn verify_signing_key(
 /// [AuthImpl::get_signing_key] calls it for signing keys. An app
 /// with credentials of its own which sign requests calls it for
 /// those, once it found the credential by the Ed25519 public key.
+/// Nothing is logged here: where it refuses the request of an
+/// enrolled credential, log that with [warn_post_quantum_refusal].
 ///
 /// - `Ok(None)`: the request is taken.
 /// - `Ok(Some(fingerprint))`: the request is taken, and the
@@ -1791,8 +1921,9 @@ pub fn verify_signing_key(
 /// - `401` otherwise, [uncounted][mogh_error::Error::uncounted] (the
 ///   signature verified, it is no guess):
 ///   - signed with another ML-DSA-65 key than the pinned one,
-///     whatever the policy: whoever found the Ed25519 private key
-///     signs with a key of their own;
+///     whatever the policy ([SIGNED_WITH_ANOTHER_POST_QUANTUM_KEY]):
+///     whoever found the Ed25519 private key signs with a key of
+///     their own;
 ///   - signed with the Ed25519 key alone, where the policy takes that
 ///     no more ([POST_QUANTUM_SIGNATURE_REQUIRED], so a client can
 ///     tell it from a key the server doesn't know): for an enrolled
@@ -1826,8 +1957,8 @@ pub fn check_post_quantum_pin(
   match (pinned, proved) {
     // Fingerprints are public: nothing to keep from the timing.
     (Some(pinned), Some(proved)) if pinned == proved => Ok(None),
-    (Some(_), Some(_)) => refused(String::from(
-      "Signed with another post-quantum key than the one this key is registered with",
+    (Some(_), Some(_)) => refused(format!(
+      "{SIGNED_WITH_ANOTHER_POST_QUANTUM_KEY} than the one this key is registered with"
     )),
     (Some(_), None) => match policy {
       PostQuantumSignatures::Optional => Ok(None),
@@ -1846,12 +1977,6 @@ pub fn check_post_quantum_pin(
     (None, None) => Ok(None),
   }
 }
-
-/// How the refusal of a credential which is not enrolled starts,
-/// where only enrolled ones are taken
-/// ([PostQuantumSignatures::Required], [check_post_quantum_pin]).
-pub const POST_QUANTUM_KEY_NOT_REGISTERED: &str =
-  "This key is registered without its post-quantum key";
 
 /// Refuses a key which is disabled or expired,
 /// [uncounted][mogh_error::Error::uncounted]: a signing key after the
@@ -2461,8 +2586,11 @@ mod tests {
     signed_body_timeout: std::time::Duration,
   }
 
+  /// With a wide tolerance: most tests sign a request once and check
+  /// it many times, for which the default second is too short on a
+  /// busy machine. Those about the tolerance have their own.
   const KEYED: KeyedAuth = KeyedAuth {
-    timestamp_tolerance_ms: 1_000,
+    timestamp_tolerance_ms: 30_000,
     signed_body_limit: 2 * 1024 * 1024,
     signed_body_timeout: std::time::Duration::from_secs(30),
   };
@@ -2986,6 +3114,9 @@ mod tests {
     fn signing_keys_enabled(&self) -> bool {
       true
     }
+    fn signing_key_timestamp_tolerance_ms(&self) -> u64 {
+      KEYED.timestamp_tolerance_ms
+    }
     fn get_user(
       &self,
       user_id: String,
@@ -3437,7 +3568,7 @@ mod tests {
     );
     assert!(
       message.starts_with(SIGNED_AT_ANOTHER_TIME)
-        && message.contains("1000ms are tolerated"),
+        && message.contains("30000ms are tolerated"),
       "{message}"
     );
     // What is no signature is told so too, one which doesn't verify
@@ -3569,8 +3700,12 @@ mod tests {
     let timestamp = now_ms() - 20_000;
     let signed = sign(&Method::POST, &uri, timestamp, b"");
     let headers = signed.headers();
+    let strict = KeyedAuth {
+      timestamp_tolerance_ms: 1_000,
+      ..KEYED
+    };
     let err = extract_request_public_key(
-      &KEYED,
+      &strict,
       &Method::POST,
       &uri,
       &headers,
@@ -4215,6 +4350,138 @@ mod tests {
     );
   }
 
+  /// A client which repeats a refused request doesn't fill the log:
+  /// the holder of the Ed25519 private key can send it at will. The
+  /// next line after ten minutes tells how many were left out.
+  #[test]
+  fn test_repeated_post_quantum_refusals_are_logged_once() {
+    let mut logged = LoggedRefusals::default();
+    let start = Instant::now();
+    assert_eq!(
+      logged.log("signing key", "KEY", false, start),
+      Some(0)
+    );
+    for _ in 0..3 {
+      assert_eq!(
+        logged.log("signing key", "KEY", false, start),
+        None
+      );
+    }
+    // A line of its own each: with a post-quantum key too, for
+    // another credential, and for another kind.
+    assert_eq!(
+      logged.log("signing key", "KEY", true, start),
+      Some(0)
+    );
+    assert_eq!(
+      logged.log("signing key", "OTHER", false, start),
+      Some(0)
+    );
+    assert_eq!(
+      logged.log("device key", "KEY", false, start),
+      Some(0)
+    );
+    // Left out until ten minutes after the line.
+    let almost = start + LoggedRefusals::LOGGED_AGAIN_AFTER
+      - Duration::from_millis(1);
+    assert_eq!(logged.log("signing key", "KEY", false, almost), None);
+    // Then logged with the four left out. The others, which left
+    // none out, are forgotten.
+    let later = start + LoggedRefusals::LOGGED_AGAIN_AFTER;
+    assert_eq!(
+      logged.log("signing key", "KEY", false, later),
+      Some(4)
+    );
+    assert_eq!(logged.0.len(), 1);
+    // Counted anew from that line, and kept past the ten minutes
+    // for the next line, however late it comes.
+    assert_eq!(logged.log("signing key", "KEY", false, later), None);
+    let much_later = later + 100 * LoggedRefusals::LOGGED_AGAIN_AFTER;
+    assert_eq!(
+      logged.log("device key", "OTHER", false, much_later),
+      Some(0)
+    );
+    assert_eq!(logged.0.len(), 2);
+    assert_eq!(
+      logged.log("signing key", "KEY", false, much_later),
+      Some(1)
+    );
+    // Without refusals left out, forgotten after the ten minutes.
+    let last = much_later + LoggedRefusals::LOGGED_AGAIN_AFTER;
+    assert_eq!(logged.log("device key", "KEY", true, last), Some(0));
+    assert_eq!(logged.0.len(), 1);
+  }
+
+  /// What the log gets of a refused request repeated: one line, and
+  /// ten minutes later one which tells how many were left out.
+  #[test]
+  fn test_repeated_post_quantum_refusals_tell_how_many_were_left_out()
+  {
+    use crate::test_support::logged_with;
+    // Records from here on.
+    logged_with("public_key", "");
+    let lines = |public_key: &str| {
+      logged_with("public_key", public_key)
+        .into_iter()
+        .map(|event| {
+          assert_eq!(event.level, tracing::Level::WARN);
+          event.message
+        })
+        .collect::<Vec<_>>()
+    };
+    const ALONE: &str = "Request of an enrolled device key refused: signed with the Ed25519 key alone";
+    const ANOTHER: &str = "Request of an enrolled device key refused: signed with another post-quantum key";
+
+    // The function apps call.
+    let public_key = "left-out-now";
+    for _ in 0..5 {
+      warn_post_quantum_refusal("device key", public_key, None);
+    }
+    assert_eq!(lines(public_key), [ALONE]);
+
+    // Ten minutes on.
+    let logged = Mutex::new(LoggedRefusals::default());
+    let public_key = "left-out-later";
+    let start = Instant::now();
+    for _ in 0..1201 {
+      warn_post_quantum_refusal_at(
+        &logged,
+        "device key",
+        public_key,
+        None,
+        start,
+      );
+    }
+    warn_post_quantum_refusal_at(
+      &logged,
+      "device key",
+      public_key,
+      Some("THEIRS"),
+      start,
+    );
+    let later = start + LoggedRefusals::LOGGED_AGAIN_AFTER;
+    for proved in [None, Some("THEIRS"), None] {
+      warn_post_quantum_refusal_at(
+        &logged,
+        "device key",
+        public_key,
+        proved,
+        later,
+      );
+    }
+    assert_eq!(
+      lines(public_key),
+      [
+        ALONE.to_string(),
+        ANOTHER.to_string(),
+        format!(
+          "{ALONE} | 1200 more since the last line, not logged"
+        ),
+        ANOTHER.to_string(),
+      ]
+    );
+  }
+
   /// Which requests [check_post_quantum_pin] takes, by the key the
   /// request proved and the one kept for the credential.
   #[test]
@@ -4248,8 +4515,7 @@ mod tests {
             NotRegistered
           } else {
             assert!(
-              text
-                .starts_with("Signed with another post-quantum key"),
+              text.starts_with(SIGNED_WITH_ANOTHER_POST_QUANTUM_KEY),
               "{text}"
             );
             AnotherKey
@@ -4488,7 +4754,7 @@ mod tests {
     let tolerance = KEYED.timestamp_tolerance_ms as i64;
     // Eg. a client whose clock runs ahead, which a later check
     // would find within the tolerance.
-    let early = now_ms() + tolerance + 500;
+    let early = now_ms() + 2 * tolerance;
     let mut connect = signed_request(Some(early), BODY);
     *connect.method_mut() = Method::CONNECT;
     let with_header = |header: &'static str, value: &str| {
@@ -4644,7 +4910,7 @@ mod tests {
     assert_eq!(
       refused("0"),
       format!(
-        "{SIGNED_AT_ANOTHER_TIME}: X-API-TIMESTAMP is {now}ms from it, 1000ms are tolerated"
+        "{SIGNED_AT_ANOTHER_TIME}: X-API-TIMESTAMP is {now}ms from it, {tolerance}ms are tolerated"
       )
     );
     // No time in the one form it has: digits, as a number prints.
@@ -5703,13 +5969,20 @@ mod tests {
 
   /// [ServedAuth] whose hook remembers the signatures it accepts in
   /// a [SeenSignatures](crate::replay::SeenSignatures), as an app
-  /// opting in does: the store's window is the short tolerance plus
-  /// the body timeout of [ServedAuth].
+  /// opting in does: the store's window is the tolerance plus the
+  /// body timeout. The tolerance is a wider one than that of
+  /// [ServedAuth]: a signature is sent three times within it.
   struct SeenSignaturesAuth(ServedAuth);
+
+  const SEEN_TOLERANCE: std::time::Duration =
+    std::time::Duration::from_secs(2);
 
   impl AuthImpl for SeenSignaturesAuth {
     fn new() -> Self {
-      SeenSignaturesAuth(ServedAuth::new())
+      SeenSignaturesAuth(ServedAuth(KeyedAuth {
+        timestamp_tolerance_ms: SEEN_TOLERANCE.as_millis() as u64,
+        ..KEYED
+      }))
     }
     fn host(&self) -> &str {
       self.0.host()
@@ -5766,8 +6039,8 @@ mod tests {
   /// The late body bypass, through the middlewares: the timestamp is
   /// checked when the headers arrive, the replay once the body has.
   /// A replay whose headers come at once but whose body is held back
-  /// three tolerances (where a store keeping signatures for the
-  /// tolerance alone has forgotten the original) is refused as a
+  /// until a store keeping signatures for the tolerance alone (and
+  /// its second of slack) has forgotten the original is refused as a
   /// replay, while a request signed anew whose body takes as long is
   /// accepted: the store's window is the tolerance plus the body
   /// timeout. On an app's api and behind two middlewares alike.
@@ -5775,9 +6048,9 @@ mod tests {
   async fn test_seen_signatures_refuse_replays_with_late_bodies() {
     let address = serve_for::<SeenSignaturesAuth>().await;
     let late = || {
-      SendBody::After(std::time::Duration::from_millis(
-        3 * SERVED_TOLERANCE_MS,
-      ))
+      SendBody::After(
+        SEEN_TOLERANCE + std::time::Duration::from_secs(1),
+      )
     };
     let now = || SendBody::After(std::time::Duration::ZERO);
     let replay_refusal = |path: &str, answer: &[u8]| {
@@ -5789,7 +6062,7 @@ mod tests {
       );
     };
     // Each client its own, so no refusal locks another out.
-    for (i, path) in ["/read", "/stacked"].into_iter().enumerate() {
+    let check = async |i: usize, path: &'static str| {
       let ip = |k: usize| format!("198.51.100.{}", 10 * i + k);
       let uri = Uri::from_static(path);
       let original = sign(&Method::POST, &uri, now_ms(), BODY);
@@ -5811,7 +6084,8 @@ mod tests {
       replay_refusal(path, &replay.1);
       assert_eq!(slow.0, StatusCode::OK, "{path}");
       assert_eq!(slow.1, BODY, "{path}");
-    }
+    };
+    tokio::join!(check(0, "/read"), check(1, "/stacked"));
   }
 
   /// An app whose signing keys are stored ([PINNED_KEYS]) and
@@ -6080,7 +6354,7 @@ mod tests {
       assert_eq!(status, StatusCode::UNAUTHORIZED);
       let answer = String::from_utf8_lossy(&answer);
       assert!(
-        answer.contains("Signed with another post-quantum key"),
+        answer.contains(SIGNED_WITH_ANOTHER_POST_QUANTUM_KEY),
         "{answer}"
       );
     }
@@ -6431,7 +6705,7 @@ mod tests {
         send(INSIDE, path, forged(&client, &uri)).await;
       assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
       assert!(
-        answer.contains("Signed with another post-quantum key"),
+        answer.contains(SIGNED_WITH_ANOTHER_POST_QUANTUM_KEY),
         "{path} {answer}"
       );
 

@@ -698,6 +698,12 @@ pub trait AuthImpl: Send + Sync + 'static {
   /// [middleware::check_api_key_cidr_whitelist] and
   /// [middleware::check_user_cidr_whitelist] for custom implementations.
   ///
+  /// A signed request of a user who is not enabled, let through when
+  /// `require_user_enabled` is `false`, must not enroll its signing
+  /// key: an implementation which loads the user itself calls
+  /// [SignedBy::enroll_nothing] for it.
+  /// [middleware::get_user_from_request_authentication] does.
+  ///
   /// An error refuses the request and counts as a failed attempt
   /// against [Self::general_rate_limiter], unless it is marked with
   /// [uncounted][mogh_error::Error::uncounted] (server errors, 5xx, are
@@ -743,6 +749,9 @@ pub trait AuthImpl: Send + Sync + 'static {
   /// is not checked here, as the user is not loaded.
   /// Use [middleware::get_user_from_request_authentication] or
   /// [middleware::check_user_cidr_whitelist] after loading the user.
+  /// The first also keeps the signed request of a user who is not
+  /// enabled from enrolling its signing key, for which an app loading
+  /// the user itself calls [SignedBy::enroll_nothing].
   ///
   /// The auth management api authenticates its requests with this,
   /// and counts an error as a failed attempt against
@@ -2166,8 +2175,8 @@ pub trait AuthImpl: Send + Sync + 'static {
   /// after, so this is what keeps a request from being accepted long
   /// after it was signed: its headers sent in time, its body held
   /// back. Raise it along with the limit for larger bodies, and mind
-  /// that it adds to how long an app has to remember the signatures
-  /// it has seen ([replay::SeenSignatures] reads it from here).
+  /// that it adds to how long an app has to remember the requests it
+  /// has seen ([replay::SeenSignatures] reads it from here).
   fn signed_request_body_timeout(&self) -> Duration {
     Duration::from_secs(30)
   }
@@ -2202,15 +2211,14 @@ pub trait AuthImpl: Send + Sync + 'static {
   /// expiry and cidr whitelist, as for an api key.
   ///
   /// `post_quantum` is the fingerprint of the ML-DSA-65 key which
-  /// goes with the public key, when the key was registered with it:
-  /// store it with the key
+  /// goes with the public key, when the key was registered with it,
+  /// and for a key pair the server generated (under every
+  /// [PostQuantumSignatures]): store it with the key
   /// ([StoredSigningKey::post_quantum][api_key::StoredSigningKey::post_quantum]),
   /// the key is enrolled from the start. `None` for a key registered
-  /// by its Ed25519 public key alone, and for one the server
-  /// generated (it is enrolled by the first request signed with both
-  /// keys which the server accepts, so a client which can't make the
-  /// post-quantum signature can use it), unless only enrolled keys
-  /// are taken ([PostQuantumSignatures::Required]).
+  /// by its Ed25519 public key alone: it is enrolled by the first
+  /// request signed with both keys which the server accepts, so a
+  /// client which can't make the post-quantum signature can use it.
   ///
   /// ⚠️ Public keys are not secret, and one given to `CreateSigningKey`
   /// is chosen by the caller. Store them unique across all users (eg.
@@ -2336,7 +2344,9 @@ pub trait AuthImpl: Send + Sync + 'static {
   /// computer. So after [middleware::verify_signing_key] (and what
   /// else it refuses), it calls [middleware::check_post_quantum_pin]
   /// with the stored fingerprint and [SignedBy::post_quantum], passes
-  /// its refusal on, and for `Ok(Some(_))` returns a key whose
+  /// its refusal on (logged with
+  /// [middleware::warn_post_quantum_refusal] for an enrolled key),
+  /// and for `Ok(Some(_))` returns a key whose
   /// [enroll_post_quantum][api_key::AuthApiKeyImpl::enroll_post_quantum]
   /// is `true` (a struct of the app's own: [api_key::AuthApiKey]
   /// never is). A [api_key::StoredSigningKey] doesn't convert into
@@ -2362,6 +2372,7 @@ pub trait AuthImpl: Send + Sync + 'static {
         // (`required`), not for what the request is signed with.
         if stored.post_quantum.is_some() {
           middleware::warn_post_quantum_refusal(
+            "signing key",
             &signed_by.public_key,
             signed_by.post_quantum.as_deref(),
           );
@@ -3135,6 +3146,16 @@ mod tests {
     .await
   }
 
+  /// The policy of an app which names none: an enrolled key has to
+  /// sign with both of its keys.
+  #[test]
+  fn test_default_post_quantum_signatures() {
+    assert_eq!(
+      TestAuth::new().signing_key_post_quantum_signatures(),
+      PostQuantumSignatures::Enrolled
+    );
+  }
+
   /// The default [AuthImpl::get_signing_key] and the post-quantum key
   /// of a request: a key which has none stored is enrolled with the
   /// one its request proved, an enrolled key signs with that one, and
@@ -3143,7 +3164,11 @@ mod tests {
   /// none is enrolled by a request.
   #[tokio::test]
   async fn test_default_get_signing_key_post_quantum() {
-    use mogh_auth_client::signature::POST_QUANTUM_SIGNATURE_REQUIRED;
+    use mogh_auth_client::signature::{
+      POST_QUANTUM_KEY_NOT_REGISTERED,
+      POST_QUANTUM_SIGNATURE_REQUIRED,
+      SIGNED_WITH_ANOTHER_POST_QUANTUM_KEY as ANOTHER_KEY,
+    };
     async fn get(
       auth: &StoredKeysAuth,
       public_key: &str,
@@ -3158,7 +3183,6 @@ mod tests {
       let text = format!("{:#}", err.error);
       assert!(text.starts_with(starts_with), "{text}");
     };
-    const ANOTHER_KEY: &str = "Signed with another post-quantum key";
 
     for policy in [
       PostQuantumSignatures::Optional,
@@ -3276,7 +3300,7 @@ mod tests {
     // nothing says it is the key of the owner.
     refused(
       get(&auth, "never", Some("FIRST")).await.unwrap_err(),
-      middleware::POST_QUANTUM_KEY_NOT_REGISTERED,
+      POST_QUANTUM_KEY_NOT_REGISTERED,
     );
     assert_eq!(auth.pinned("never"), None);
     assert_eq!(auth.pins(), 0);
@@ -3375,10 +3399,9 @@ mod tests {
       format!("{:#}", checked.error)
     );
     assert!(
-      err
-        .error
-        .to_string()
-        .starts_with("Signed with another post-quantum key"),
+      err.error.to_string().starts_with(
+        mogh_auth_client::signature::SIGNED_WITH_ANOTHER_POST_QUANTUM_KEY
+      ),
       "{:#}",
       err.error
     );
@@ -3534,6 +3557,21 @@ mod tests {
     assert_eq!(logged(raced), [""; 0]);
     accept(&auth, second).await.unwrap_err();
     assert_eq!(logged(raced), [ANOTHER]);
+
+    // An app logs those of a credential of its own by its name.
+    let device = "logged-device";
+    for proved in [Some("THEIRS"), None] {
+      middleware::warn_post_quantum_refusal(
+        "device key",
+        device,
+        proved,
+      );
+    }
+    assert_eq!(
+      logged(device),
+      [ANOTHER, ALONE]
+        .map(|m| m.replace("signing key", "device key"))
+    );
   }
 
   /// The mark of a request which enrolls its key is shared by the

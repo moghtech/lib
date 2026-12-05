@@ -1292,9 +1292,11 @@ once one is stored:
 
 - from `CreateSigningKey`, when the public key is given with the fingerprint
   (`<public key>.<fingerprint>`, as the `mogh_pki` key CLI prints a public
-  key): `AuthImpl::create_signing_key` gets it as `post_quantum`;
-- otherwise by the first request the key signs with both keys which the
-  server accepts: one which passed every check and is about to be handled.
+  key), and when the server generates the key pair (no public key given):
+  `AuthImpl::create_signing_key` gets it as `post_quantum`;
+- otherwise (a public key given alone) by the first request the key signs
+  with both keys which the server accepts: one which passed every check and
+  is about to be handled.
   Nothing breaks the Ed25519 half of that request today, which is what the
   first use rests on.
 
@@ -1341,22 +1343,32 @@ app's config):
   client. `required` is the end state, for once the keys in use are enrolled:
   nothing is left the Ed25519 key alone is good for, so a key which is not
   enrolled is refused whatever it signs with (its first request with both
-  signatures would enroll whichever ML-DSA-65 key came with it),
-  `CreateSigningKey` refuses a public key without its fingerprint (`400`), and
-  a key the server generates is stored with it.
+  signatures would enroll whichever ML-DSA-65 key came with it), and
+  `CreateSigningKey` refuses a public key without its fingerprint (`400`).
 - A key the server generates (`CreateSigningKey` without a public key) is
-  otherwise stored without, and enrolled by its first request like any
-  other: its private key also works in a client which signs with the Ed25519
-  key alone, for as long as it is only used there. ⚠️ Its private key (the
-  Ed25519 seed its ML-DSA-65 key is derived from) travels in the create
-  response, so it is as secret as the connection which delivered it: a key
-  which should hold against a quantum computer is made on the client and
-  registered as `<public key>.<fingerprint>`.
+  stored with its fingerprint whatever the policy: the server holds its
+  private key, and knows the ML-DSA-65 key derived from it. Its private key
+  is for a client which signs with both keys (refused with the Ed25519 key
+  alone, except under `optional`), and no first request is left for
+  whoever found the Ed25519 private key to enroll a post-quantum key of
+  their own with. ⚠️ That private key (the Ed25519 seed its ML-DSA-65 key is
+  derived from) travels in the create response, so it is as secret as the
+  connection which delivered it: a key which should hold against a quantum
+  computer is made on the client and registered as
+  `<public key>.<fingerprint>`.
+- A key for a client which can't make the second signature is made on the
+  client and registered by its public key alone (where the policy isn't
+  `required`): it is enrolled by its first request signed with both keys,
+  and taken with the Ed25519 signature alone until then.
 - The refusals are `401`, uncounted by the rate limiter (the signature
   verified: no guess). One for a missing post-quantum signature starts with
   `signature::POST_QUANTUM_SIGNATURE_REQUIRED`, so a client can tell it from a
   key the server doesn't know: the key is fine, the client has to sign with
-  both.
+  both. One for another ML-DSA-65 key than the enrolled one starts with
+  `signature::SIGNED_WITH_ANOTHER_POST_QUANTUM_KEY`, and one for a key which is
+  not enrolled, under `required`, with
+  `signature::POST_QUANTUM_KEY_NOT_REGISTERED`: that key is registered again,
+  with its fingerprint.
 - Store the fingerprint next to the public key (a nullable column). ⚠️
   `pin_signing_key_post_quantum` sets it only where none is stored and
   returns the one the key has after that, in one statement (`UPDATE ... SET
@@ -1375,7 +1387,14 @@ app's config):
   request of an enrolled key which is signed with another ML-DSA-65 key, or
   with none where that is refused: its Ed25519 signature verified, so
   somebody else may hold the Ed25519 private key (or a client of the key's
-  owner signs without the post-quantum key).
+  owner signs without the post-quantum key). Nothing else shows it, so an app
+  which compares the keys itself logs it too, with
+  `middleware::warn_post_quantum_refusal(kind, public_key, proved)` (`kind` is
+  what it calls the credential, eg. `device key`). The holder of the Ed25519
+  private key can repeat such a request at will (the refusal isn't counted),
+  so the same warning is logged once in ten minutes, and the next one tells
+  how many were left out in between (`| 1200 more since the last line, not
+  logged`).
 - An override of `get_signing_key` compares the keys itself, with
   `middleware::check_post_quantum_pin(policy, stored, proved)`: the server
   does it nowhere else. For `Ok(Some(_))` it returns a key whose
@@ -1393,7 +1412,20 @@ app's config):
   fraction of a millisecond to sign and to verify. A proxy in front of the
   server which caps a header below 8 KB has to allow more.
 - What it doesn't cover: a request is as confidential as its TLS connection,
-  and a jwt, an api key or a passkey is what it was before.
+  and a jwt, an api key or a passkey is what it was before. So is the token of
+  a login provider or trusted issuer, which is exchanged for a jwt
+  (`POST /token`, `ExchangeExternalForJwt`): it is signed with RSA, ECDSA or
+  Ed25519 alone.
+
+Since 12.1 a key pair the server generates (`CreateSigningKey` without a
+public key) is stored with its fingerprint, enrolled from the start, whatever
+the policy (before, only under `required`). Its private key no longer signs
+with the Ed25519 key alone where the policy is `enrolled`: a client which
+can't make the second signature gets a key made on the client, registered by
+its public key alone. `AuthImpl::create_signing_key` gets `Some` fingerprint
+for such a key. `middleware::warn_post_quantum_refusal` is new: the warning
+of the default `get_signing_key`, for an app's own credentials, logged once
+in ten minutes for the same refusal, with the number left out in between.
 
 Since 12.0 requests are signed with both keys
 ([Post-quantum signatures](#post-quantum-signatures)). The signatures of 11.x

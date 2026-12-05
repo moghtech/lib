@@ -532,11 +532,7 @@ mod tests {
 
   #[tokio::test]
   async fn test_unreachable_github_is_an_error_without_the_secret() {
-    // Nothing listens there.
-    let listener =
-      std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
+    let (url, _socket) = crate::provider::unreachable_server();
     let provider = test_provider().with_base_urls(&url, &url);
     let err =
       match provider.get_access_token("code", &challenge().1).await {

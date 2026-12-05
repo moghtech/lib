@@ -2004,15 +2004,10 @@ mod tests {
     let address = serve_issuer(None).await;
     let with_credentials =
       address.replace("http://", "http://user:hunter2@");
-    // Nothing listens there anymore
-    let closed = {
-      let listener =
-        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-      format!(
-        "http://user:hunter2@{}",
-        listener.local_addr().unwrap()
-      )
-    };
+    let (unreachable, _socket) =
+      crate::provider::unreachable_server();
+    let closed =
+      unreachable.replace("http://", "http://user:hunter2@");
     for (id, issuer, keys) in [
       (
         "fetch-credentials-unreachable",
@@ -2057,7 +2052,6 @@ mod tests {
     );
     // Nor a key in the query, by the context or by the http
     // client's error under it.
-    let unreachable = closed.replace("user:hunter2@", "");
     for url in [
       format!("{unreachable}/keys?token=hunter2"),
       format!("{address}/missing?token=hunter2"),

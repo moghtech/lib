@@ -1099,8 +1099,6 @@ mod tests {
     }
   }
 
-  /// A failed sync fails the request, but the update is stored and
-  /// in effect: it is audited, and the old keys are evicted.
   /// A request dropped while its update is stored (the admin's client
   /// gone) doesn't leave the new rules in effect but unapplied to the
   /// users they had: the update runs to its end, the users synced, the
@@ -1164,14 +1162,25 @@ mod tests {
     assert_eq!(synced[0].0, created.id);
     assert!(synced[0].1.iter().all(|access| !access.enabled));
     assert!(!auth.stored.lock().unwrap()[0].enabled);
-    // In the request's context, and unlocked once done.
+    // In the request's context, and unlocked once done: the sync is
+    // recorded as it begins, so an exchange still waits for its end.
     assert_eq!(
       auth.sync_context.lock().unwrap().clone(),
       Some(context)
     );
-    assert!(!exchange_waits(&created.id).await);
+    tokio::time::timeout(
+      std::time::Duration::from_secs(10),
+      crate::provider::workload::lock_workload_user(
+        &created.id,
+        "rule",
+      ),
+    )
+    .await
+    .expect("the issuer stays locked");
   }
 
+  /// A failed sync fails the request, but the update is stored and
+  /// in effect: it is audited, and the old keys are evicted.
   #[tokio::test]
   async fn test_failed_sync_fails_the_update() {
     use crate::provider::workload::load_verification_keys;

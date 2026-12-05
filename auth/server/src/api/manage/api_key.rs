@@ -200,13 +200,15 @@ async fn check_public_key_unused<I: AuthImpl + ?Sized>(
 /// stored while they were enabled can be removed.
 ///
 /// A public key given with the fingerprint of its ML-DSA-65 key
-/// (`<public key>.<fingerprint>`) is enrolled from the start. One
-/// given without, and one generated here, is enrolled by the first
-/// request it signs with both keys which the server accepts, so the
-/// private key the response carries also works in a client which
-/// can't make the post-quantum signature. Where only enrolled keys
-/// are taken ([PostQuantumSignatures::Required]) a generated key is
-/// stored with its fingerprint, and a public key without one is
+/// (`<public key>.<fingerprint>`) is enrolled from the start, and so
+/// is a key pair generated here, whatever
+/// [AuthImpl::signing_key_post_quantum_signatures] says: its private
+/// key is for a client which signs with both keys. A public key given
+/// without its fingerprint is enrolled by the first request it signs
+/// with both keys which the server accepts: a client which can't make
+/// the post-quantum signature gets a key this way (it makes the pair
+/// and registers the public key alone). Where only enrolled keys are
+/// taken ([PostQuantumSignatures::Required]) such a public key is
 /// refused (BAD_REQUEST).
 ///
 /// A generated key's private key (the Ed25519 seed its ML-DSA-65 key
@@ -234,10 +236,6 @@ pub async fn create_signing_key<I: AuthImpl + ?Sized>(
     normalize_cidr_whitelist(auth, body.cidr_whitelist)?;
 
   let public_key = body.public_key.trim();
-  // Only enrolled keys authenticate: one stored without its
-  // fingerprint could never be used.
-  let enrolled_only = auth.signing_key_post_quantum_signatures()
-    == PostQuantumSignatures::Required;
 
   let (private_key, public_key, post_quantum) = if public_key
     .is_empty()
@@ -245,23 +243,31 @@ pub async fn create_signing_key<I: AuthImpl + ?Sized>(
     let key_pair = mogh_pki::EncodedKeyPair::generate(
       mogh_pki::PkiKind::Signature,
     )?;
-    let post_quantum = if enrolled_only {
-      key_pair
-        .hybrid_public_key(mogh_pki::PkiKind::Signature)?
-        .post_quantum
-        .map(mogh_pki::pq::PqFingerprint::into_inner)
-    } else {
-      None
-    };
+    // The server made the private key, so it knows the post-quantum
+    // key derived from it: stored with its fingerprint, under every
+    // policy. Without it the first request signed with both keys
+    // would enroll the key, and whoever found the Ed25519 private key
+    // from the public key could send that one first, with a
+    // post-quantum key of their own.
+    let post_quantum = key_pair
+      .hybrid_public_key(mogh_pki::PkiKind::Signature)?
+      .post_quantum
+      .context("Failed to derive the post-quantum key")?
+      .into_inner();
     (
       Some(key_pair.private.into_inner()),
       key_pair.public.into_inner(),
-      post_quantum,
+      Some(post_quantum),
     )
   } else {
     let (public_key, post_quantum) =
       normalize_public_key(public_key)?;
-    if enrolled_only && post_quantum.is_none() {
+    // Where only enrolled keys authenticate, one stored without its
+    // fingerprint could never be used.
+    if post_quantum.is_none()
+      && auth.signing_key_post_quantum_signatures()
+        == PostQuantumSignatures::Required
+    {
       return Err(
         anyhow!(
           "This server only takes signing keys registered with their post-quantum key: give the public key with its fingerprint (<public key>.<fingerprint>), as the client holding the private key prints it"
@@ -758,11 +764,12 @@ mod tests {
 
   /// A public key given with the fingerprint of its ML-DSA-65 key is
   /// stored with it (enrolled from the start), in the form requests
-  /// are matched with. One given without, and one the server
-  /// generates, is stored without: its first request signed with
-  /// both keys enrolls it. The key is one key either way: found by
-  /// its Ed25519 public key, to refuse a second one and to delete
-  /// it.
+  /// are matched with, and so is a key pair the server generates:
+  /// with the fingerprint of the ML-DSA-65 key of the private key it
+  /// returns. One given without is stored without: its first request
+  /// signed with both keys enrolls it. The key is one key either way:
+  /// found by its Ed25519 public key, to refuse a second one and to
+  /// delete it.
   #[tokio::test]
   async fn test_create_signing_key_with_a_post_quantum_key() {
     let create = |public_key: String| CreateSigningKey {
@@ -802,7 +809,8 @@ mod tests {
           .await
           .unwrap();
       }
-      // Without.
+      // Without: the way to a key for a client which signs with the
+      // Ed25519 key alone.
       create_signing_key(
         &auth,
         "user".into(),
@@ -810,8 +818,9 @@ mod tests {
       )
       .await
       .unwrap();
-      // Generated: the private key works in a client which signs
-      // with the Ed25519 key alone.
+      // Generated: enrolled with the post-quantum key of the private
+      // key it returns, also where keys which are not enrolled are
+      // taken.
       let res = create_signing_key(
         &auth,
         "user".into(),
@@ -831,7 +840,10 @@ mod tests {
           (public_key.clone(), Some(fingerprint(&keys))),
           (public_key.clone(), Some(fingerprint(&keys))),
           (public_key, None),
-          (generated.public().to_string(), None),
+          (
+            generated.public().to_string(),
+            Some(fingerprint(&generated))
+          ),
         ]
       );
       // A key which is stored is not stored again with a
@@ -866,8 +878,8 @@ mod tests {
   /// Where only enrolled keys are taken
   /// ([PostQuantumSignatures::Required]), none is stored without its
   /// fingerprint, as it could never be used: a generated key is
-  /// stored with the one of its own ML-DSA-65 key, a public key
-  /// without one is refused.
+  /// stored with the one of its own ML-DSA-65 key (as under every
+  /// policy), a public key without one is refused.
   #[tokio::test]
   async fn test_create_signing_key_where_only_enrolled_keys_are_taken()
    {

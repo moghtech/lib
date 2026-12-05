@@ -374,6 +374,56 @@ mod tests {
       .unwrap();
   }
 
+  /// What a request is known by ([AcceptedSignature::replay_key]):
+  /// its key, timestamp and nonce. One which has another of these is
+  /// a request of its own (a client signs more than one in a
+  /// millisecond, and another key signs the same nonce), and nothing
+  /// else of a request makes it one: whoever broke one half of a
+  /// hybrid signature signs the same request again, also with a
+  /// post-quantum key of their own.
+  #[test]
+  fn requests_are_told_apart_by_key_timestamp_and_nonce() {
+    let auth = ReplayGuarded::DEFAULTS;
+    let seen = SeenSignatures::new();
+    let now = now_ms();
+    let first = accepted(now);
+    seen.accept_once(&auth, &first).unwrap();
+    for other in [
+      AcceptedSignature {
+        public_key: String::from("another key"),
+        ..first.clone()
+      },
+      AcceptedSignature {
+        timestamp: now + 1,
+        ..first.clone()
+      },
+      AcceptedSignature {
+        nonce: nonce(),
+        ..first.clone()
+      },
+    ] {
+      seen.accept_once(&auth, &other).unwrap();
+    }
+    for copy in [
+      first.clone(),
+      AcceptedSignature {
+        signature: String::from("another signature"),
+        ..first.clone()
+      },
+      AcceptedSignature {
+        post_quantum: Some(String::from("another fingerprint")),
+        ..first.clone()
+      },
+      AcceptedSignature {
+        host: String::from("another.example.com"),
+        ..first.clone()
+      },
+    ] {
+      let err = seen.accept_once(&auth, &copy).unwrap_err();
+      assert_eq!(err.status, StatusCode::UNAUTHORIZED, "{copy:?}");
+    }
+  }
+
   /// The bypass: the auth server checks the timestamp when the
   /// headers arrive, the replay check runs once the body did. A
   /// replay whose headers came in time but whose body was held back

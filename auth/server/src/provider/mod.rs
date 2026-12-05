@@ -26,6 +26,19 @@ pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// may take ([http::client_builder]).
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The url of a server which isn't there. Its port is bound without
+/// listening, so nobody else gets it while the socket is kept: the
+/// port of a listener which is gone may be another test's by the time
+/// of the request.
+#[cfg(test)]
+pub(crate) fn unreachable_server() -> (String, tokio::net::TcpSocket)
+{
+  let socket = tokio::net::TcpSocket::new_v4().unwrap();
+  socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+  let url = format!("http://{}", socket.local_addr().unwrap());
+  (url, socket)
+}
+
 /// The url of a server which accepts connections and
 /// reads the requests, but never answers them.
 #[cfg(test)]
