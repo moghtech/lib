@@ -1,5 +1,9 @@
 use std::{
-  collections::HashMap, future::Future, pin::Pin, sync::OnceLock,
+  collections::HashMap,
+  future::Future,
+  path::{Path, PathBuf},
+  pin::Pin,
+  sync::OnceLock,
   time::Duration,
 };
 
@@ -216,9 +220,62 @@ pub type InnerOidcProvider = Client<
   EndpointMaybeSet,
 >;
 
+/// The `client_assertion_type` of a JWT client assertion (RFC 7523).
+const JWT_CLIENT_ASSERTION_TYPE: &str =
+  "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
+
+/// Client assertions are tokens of a few kilobytes,
+/// a larger 'client_assertion_file' is not read.
+const MAX_CLIENT_ASSERTION_LENGTH: u64 = 16 * 1024;
+
+/// Reads the client assertion (a JWT) the provider
+/// authenticates the client with from `path`.
+///
+/// Read for every request needing it: the file is rotated in
+/// place, and its tokens expire (eg. the service account token
+/// projected into a Kubernetes pod).
+///
+/// The errors name the path, never the contents.
+async fn read_client_assertion(
+  path: &Path,
+) -> anyhow::Result<String> {
+  use tokio::io::AsyncReadExt as _;
+  let file =
+    tokio::fs::File::open(path).await.with_context(|| {
+      format!(
+        "Failed to open OIDC 'client_assertion_file' at {path:?}"
+      )
+    })?;
+  let mut assertion = String::new();
+  file
+    .take(MAX_CLIENT_ASSERTION_LENGTH + 1)
+    .read_to_string(&mut assertion)
+    .await
+    .with_context(|| {
+      format!(
+        "Failed to read OIDC 'client_assertion_file' at {path:?}"
+      )
+    })?;
+  if assertion.len() as u64 > MAX_CLIENT_ASSERTION_LENGTH {
+    return Err(anyhow!(
+      "OIDC 'client_assertion_file' at {path:?} is larger than {MAX_CLIENT_ASSERTION_LENGTH} bytes"
+    ));
+  }
+  let trimmed = assertion.trim();
+  if trimmed.is_empty() {
+    return Err(anyhow!(
+      "OIDC 'client_assertion_file' at {path:?} is empty"
+    ));
+  }
+  Ok(trimmed.to_string())
+}
+
 pub struct OidcProvider {
   http: ProviderHttpClient,
   client: InnerOidcProvider,
+  /// Authenticates the client with the assertion in this file
+  /// rather than a client secret ('client_assertion_file').
+  client_assertion_file: Option<PathBuf>,
   use_full_email: bool,
   additional_scopes: Vec<String>,
   /// Audiences besides the client id which
@@ -287,11 +344,20 @@ impl OidcProvider {
       provider_metadata.scopes_supported().map(Vec::as_slice),
     );
 
+    let client_assertion_file =
+      Some(config.client_assertion_file.trim())
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+
     let client = InnerOidcProvider::from_provider_metadata(
       provider_metadata,
       ClientId::new(config.client_id.to_string()),
-      // The secret may be empty / ommitted if auth provider supports PKCE
-      if config.client_secret.is_empty() {
+      // The secret may be empty / ommitted if auth provider supports PKCE.
+      // It is not sent with a client assertion: a token request
+      // must authenticate the client one way only (RFC 6749 2.3).
+      if config.client_secret.is_empty()
+        || client_assertion_file.is_some()
+      {
         None
       } else {
         Some(ClientSecret::new(config.client_secret.to_string()))
@@ -306,6 +372,7 @@ impl OidcProvider {
     Ok(OidcProvider {
       http: shared_http_client(app_user_agent)?,
       client,
+      client_assertion_file,
       use_full_email: config.use_full_email,
       additional_scopes,
       additional_audiences: config.additional_audiences.clone(),
@@ -419,11 +486,25 @@ impl OidcProvider {
       );
     }
 
-    let token_response = self
+    let mut token_request = self
       .client
       .exchange_code(AuthorizationCode::new(code))
       .context("Failed to get Oauth token at exchange code")?
-      .set_pkce_verifier(pkce_verifier)
+      .set_pkce_verifier(pkce_verifier);
+
+    // Without a secret, the client id is sent in the request
+    // body, next to the assertion authenticating it.
+    if let Some(path) = &self.client_assertion_file {
+      let assertion = read_client_assertion(path).await?;
+      token_request = token_request
+        .add_extra_param(
+          "client_assertion_type",
+          JWT_CLIENT_ASSERTION_TYPE,
+        )
+        .add_extra_param("client_assertion", assertion);
+    }
+
+    let token_response = token_request
       .request_async(&self.http)
       .await
       .map_err(|e| token_request_error("The OIDC provider", e))?;
@@ -1467,6 +1548,196 @@ mod tests {
     assert!(
       format!("{:#}", err.error).contains("Invalid access token")
     );
+  }
+
+  /// What a token endpoint was sent:
+  /// the `Authorization` header and the form.
+  type TokenRequests = std::sync::Arc<
+    std::sync::Mutex<Vec<(Option<String>, HashMap<String, String>)>>,
+  >;
+
+  /// The test provider with a token endpoint recording its requests
+  /// and answering each with a valid login, and those requests.
+  async fn recording_provider(
+    config: &OidcConfig,
+  ) -> (OidcProvider, TokenRequests) {
+    use crate::provider::token_exchange::test_tokens::{
+      TestToken, metadata,
+    };
+    use openidconnect::TokenUrl;
+    let response = json!({
+      "access_token": "the-access-token",
+      "token_type": "bearer",
+      "id_token": TestToken {
+        nonce: Some("nonce".to_string()),
+        access_token: Some("the-access-token".to_string()),
+        ..TestToken::new(UsernameAdditionalClaims {
+          username: None,
+          extra: HashMap::new(),
+        })
+      }
+      .mint(),
+    })
+    .to_string();
+    let requests = TokenRequests::default();
+    let recorded = requests.clone();
+    let listener =
+      tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = axum::Router::new().fallback(
+      move |headers: axum::http::HeaderMap, body: String| {
+        let form = Url::parse(&format!("http://form/?{body}"))
+          .unwrap()
+          .query_pairs()
+          .into_owned()
+          .collect();
+        let authorization = headers
+          .get("authorization")
+          .map(|value| value.to_str().unwrap().to_string());
+        recorded.lock().unwrap().push((authorization, form));
+        let response = response.clone();
+        async move {
+          ([("content-type", "application/json")], response)
+        }
+      },
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let provider = OidcProvider::from_metadata(
+      "test",
+      "https://app.example.com/auth/oidc/callback".to_string(),
+      config,
+      metadata().set_token_endpoint(Some(
+        TokenUrl::new(format!("http://{address}/token")).unwrap(),
+      )),
+    )
+    .unwrap();
+    (provider, requests)
+  }
+
+  async fn login(
+    provider: &OidcProvider,
+    config: &OidcConfig,
+  ) -> mogh_error::Result<(OidcLoginInfo, TokenResponse)> {
+    provider
+      .validate_extract_login_info_and_token(
+        config,
+        (CsrfToken::new("state".to_string()), "state".to_string()),
+        "code".to_string(),
+        PkceCodeVerifier::new("v".repeat(43)),
+        &Nonce::new("nonce".to_string()),
+      )
+      .await
+  }
+
+  /// A file of this test run, removed when dropped.
+  struct TempFile(PathBuf);
+
+  impl TempFile {
+    fn new(name: &str) -> TempFile {
+      TempFile(
+        std::env::temp_dir()
+          .join(format!("mogh-auth-{}-{name}", std::process::id())),
+      )
+    }
+
+    fn path(&self) -> String {
+      self.0.to_str().unwrap().to_string()
+    }
+  }
+
+  impl Drop for TempFile {
+    fn drop(&mut self) {
+      let _ = std::fs::remove_file(&self.0);
+    }
+  }
+
+  /// With a 'client_assertion_file', the client authenticates the
+  /// code exchange with the token in the file (RFC 7523) in place
+  /// of the client secret, which is not sent even if configured.
+  /// The file is read for every login, so a rotated token is used.
+  #[tokio::test]
+  async fn test_client_assertion_authenticates_the_code_exchange() {
+    use crate::provider::token_exchange::test_tokens::CLIENT_ID;
+    let file = TempFile::new("client-assertion");
+    std::fs::write(&file.0, "first-assertion\n").unwrap();
+    let config = OidcConfig {
+      client_assertion_file: file.path(),
+      ..exchange_config(&[], &[])
+    };
+    assert!(!config.client_secret.is_empty());
+    let (provider, requests) = recording_provider(&config).await;
+
+    let (info, _) = login(&provider, &config).await.unwrap();
+    assert_eq!(info.subject.as_str(), "subject-123");
+
+    std::fs::write(&file.0, "rotated-assertion").unwrap();
+    login(&provider, &config).await.unwrap();
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for ((authorization, form), assertion) in requests
+      .iter()
+      .zip(["first-assertion", "rotated-assertion"])
+    {
+      assert_eq!(*authorization, None);
+      assert_eq!(form.get("client_secret"), None);
+      assert_eq!(form["client_id"], CLIENT_ID);
+      assert_eq!(form["client_assertion"], assertion);
+      assert_eq!(
+        form["client_assertion_type"],
+        "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+      );
+      assert_eq!(form["grant_type"], "authorization_code");
+      assert_eq!(form["code"], "code");
+    }
+  }
+
+  /// Without a 'client_assertion_file', nothing changes: the client
+  /// authenticates with its secret, and sends no assertion.
+  #[tokio::test]
+  async fn test_no_client_assertion_without_the_file() {
+    let config = exchange_config(&[], &[]);
+    let (provider, requests) = recording_provider(&config).await;
+    login(&provider, &config).await.unwrap();
+    let requests = requests.lock().unwrap();
+    let (authorization, form) = &requests[0];
+    assert!(authorization.as_ref().unwrap().starts_with("Basic "));
+    assert_eq!(form.get("client_assertion"), None);
+    assert_eq!(form.get("client_assertion_type"), None);
+  }
+
+  /// A client assertion which can't be read fails the login as a
+  /// server error naming the file, before anything is sent to the
+  /// provider: missing, empty, or too large to be a token.
+  #[tokio::test]
+  async fn test_unreadable_client_assertion_fails_the_login() {
+    let file = TempFile::new("unreadable-client-assertion");
+    let config = OidcConfig {
+      client_assertion_file: file.path(),
+      ..exchange_config(&[], &[])
+    };
+    let (provider, requests) = recording_provider(&config).await;
+
+    let contents: [(Option<String>, &str); 3] = [
+      (None, "Failed to open"),
+      (Some(" \n".to_string()), "is empty"),
+      (
+        Some("a".repeat(MAX_CLIENT_ASSERTION_LENGTH as usize + 1)),
+        "is larger than",
+      ),
+    ];
+    for (contents, expected) in contents {
+      if let Some(contents) = contents {
+        std::fs::write(&file.0, contents).unwrap();
+      }
+      let err = login(&provider, &config).await.unwrap_err();
+      assert!(err.status.is_server_error());
+      let message = format!("{:#}", err.error);
+      assert!(message.contains(expected), "{message}");
+      assert!(message.contains(&file.path()), "{message}");
+      assert!(!message.contains("aaaa"), "{message}");
+    }
+    assert!(requests.lock().unwrap().is_empty());
   }
 
   /// A provider's responses are read up to [MAX_RESPONSE_LENGTH],
