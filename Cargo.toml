@@ -18,8 +18,8 @@ repository = "https://github.com/moghtech/lib"
 
 [workspace.dependencies]
 # MOGH API
-mogh_auth_client = "12.0.0"
-mogh_auth_server = "12.0.0"
+mogh_auth_client = "12.1.0"
+mogh_auth_server = "12.1.0"
 
 # MOGH
 mogh_cache = "3.0.0"
@@ -28,14 +28,14 @@ mogh_encryption = "3.1.0"
 mogh_env_parser = "1.1.0"
 mogh_error = "2.0.1"
 mogh_logger = { version = "2.1.0", default-features = false }
-mogh_pki = "4.2.0"
+mogh_pki = "4.2.1"
 mogh_rate_limit = "3.0.0"
 mogh_request_ip = "3.1.0"
 mogh_resolver = "2.0.1"
 mogh_resolver_derive = "2.0.1"
 mogh_secret_file = "2.0.0"
-mogh_server = "4.0.1"
-mogh_supporter = "6.0.0"
+mogh_server = "4.0.2"
+mogh_supporter = "7.0.0"
 mogh_validations = "2.0.0"
 
 # CICADA
@@ -77,11 +77,7 @@ rand = "0.10.4"
 zeroize = { version = "1.9.2", features = ["derive"] }
 sha2 = "0.11.3"
 subtle = "2.6.1"
-# 'prefer-post-quantum': the aws-lc-rs provider lists the hybrid
-# X25519MLKEM768 key exchange first, which decides for a client (a
-# server takes the first one in its client's list). A default feature
-# of rustls, named here as the default features are off.
-rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
 rustls-native-certs = "0.8.5"
 
 # AUTH
