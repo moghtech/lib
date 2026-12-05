@@ -271,7 +271,13 @@ fn a_fingerprint_is_the_base64_of_32_bytes() {
     ML_DSA_FINGERPRINT
   );
 
+  // The same bytes and as long, with padding after the first group:
+  // as a pin it would be another fingerprint, which no key has.
+  let padded_in_the_middle =
+    crate::kinds::tests::padded_in_the_middle(ML_DSA_FINGERPRINT, 2);
+  assert_eq!(padded_in_the_middle.len(), ML_DSA_FINGERPRINT.len());
   for no_fingerprint in [
+    &*padded_in_the_middle,
     "",
     "LGZTg0UHCkNViPgfYef7dxuKnwTCAN2hye+H65uG+LM",
     "LGZTg0UHCkNViPgfYef7dxuKnwTCAN2hye+H65uG+LM==",

@@ -70,6 +70,24 @@ fn check_algorithm(
   Ok(())
 }
 
+/// The bytes of a base64 `text`, which has to be the one text they
+/// are encoded as: for what must not have two, like a signature
+/// somebody remembers to tell a replay.
+///
+/// Decoding alone doesn't say so. `BASE64` also reads pieces which
+/// were encoded one by one, each with its padding (`Qg==aXQ=` is
+/// `Bit`), and has no way to turn that off. So the same bytes have
+/// many texts, also ones which are as long as the one.
+pub(crate) fn decode_canonical_base64(
+  text: &str,
+) -> anyhow::Result<Vec<u8>> {
+  let bytes = data_encoding::BASE64.decode(text.as_bytes())?;
+  if data_encoding::BASE64.encode(&bytes) != text {
+    return Err(anyhow!("The base64 has padding in the middle"));
+  }
+  Ok(bytes)
+}
+
 /// Wraps a base64 body in pem framing,
 /// with lines wrapped at 64 characters per RFC 7468.
 pub(crate) fn encode_pem(label: &str, base64_body: &str) -> String {
@@ -588,7 +606,9 @@ pub fn key_spec_path(spec: &str) -> anyhow::Result<Option<&Path>> {
 
 /// A key pair loaded from a private key spec, which a file backed
 /// pair can replace while in use: [Self::rotate] in one step, or
-/// [Self::begin_rotation] in two phases.
+/// [Self::begin_rotation] in two phases. Not one whose key file is
+/// under `/run/secrets/`, where Docker puts secrets (see
+/// [Self::begin_rotation]).
 ///
 /// One rotation at a time: [Self::rotate], [Self::begin_rotation]
 /// and [Self::finish_rotation] error while another rotation of the
@@ -736,7 +756,9 @@ impl RotatableKeyPair {
   /// key. The `.pub` sidecar is refreshed on a best effort basis.
   /// The write is synchronous (no await, so the future can't be
   /// dropped between the switch and the in-memory swap). Errors
-  /// while another rotation is in flight.
+  /// while another rotation is in flight, and for a key file under
+  /// `/run/secrets/` (see [Self::begin_rotation]), before anything
+  /// is written.
   pub async fn rotate(&self) -> anyhow::Result<SpkiPublicKey> {
     self.rotate_with(|private, path| private.write_pem_sync(path))
   }
@@ -750,6 +772,7 @@ impl RotatableKeyPair {
     let Some(path) = self.path.as_deref() else {
       return Ok(self.keys.load().public.clone());
     };
+    check_rotation_outside_docker_secrets(path)?;
     let _rotating = RotationGuard::acquire(&self.rotating)?;
     let keys = EncodedKeyPair::generate(pki_kind)?;
     if let Err(e) = write(&keys.private, path) {
@@ -790,8 +813,11 @@ impl RotatableKeyPair {
   /// reads the key file as the X25519 key alone, without a word of
   /// what it left out, and mogh_pki 1 (Komodo v2.3) refuses it
   /// (`Private key must be 32 characters or less, or pkcs8
-  /// encoded`). `openssl pkey -in <file> -out <file>` gives back the
-  /// X25519 key alone.
+  /// encoded`). `openssl pkey -in <file> -out <file>.plain` writes
+  /// the X25519 key alone to a new file, and `cp <file>.plain <file>`
+  /// puts it in place with the owner and mode of the key file (`mv`
+  /// doesn't keep them). Never write to the key file itself: some
+  /// versions of openssl empty it before they read it.
   ///
   /// Processes which share the key file end up on one ML-DSA-65
   /// key, also when they start together: the file is read, and
@@ -814,9 +840,28 @@ impl RotatableKeyPair {
   /// two as well, a power loss during the write may leave neither,
   /// and there is no other copy of the key on disk as in a rotation.
   ///
-  /// Errors while a rotation is in flight, and when the key file
-  /// can't be written (a read only mount) or holds another key than
-  /// the one in use: the pair keeps its key then.
+  /// A key file which may be a copy of a secret is left as it is,
+  /// also by root, which could write it: one under `/run/secrets/`,
+  /// where Docker puts secrets, whatever its mode, and elsewhere one
+  /// without write permission for anyone (`0400`, `0444`). Such a
+  /// copy comes again without the ML-DSA-65 key: Docker Compose
+  /// copies a secret from `environment:` into the container each
+  /// time it starts it, to `/run/secrets/<name>` unless its `target`
+  /// is another absolute path, with the `mode` of the compose file
+  /// (`0444` without one). Each copy would get an ML-DSA-65 key of
+  /// its own, and whoever pinned the one before refuses it. Nothing
+  /// tells apart a copy elsewhere which has write permission (such a
+  /// secret with a `target` and a writable `mode`, or a tool which
+  /// writes the key file again): whatever makes the copy is to be
+  /// given the key file as it is once it has its ML-DSA-65 key. A
+  /// rotation refuses a key file under `/run/secrets/` too
+  /// ([Self::begin_rotation]), but writes one elsewhere, with write
+  /// permission or without.
+  ///
+  /// Errors while a rotation is in flight, and when the key file may
+  /// be a copy of a secret (above), can't be written (a read only
+  /// mount) or holds another key than the one in use: the pair keeps
+  /// its key then.
   #[cfg(feature = "hybrid")]
   pub fn add_post_quantum_key(&self) -> anyhow::Result<bool> {
     let pki_kind = self.pki_kind;
@@ -851,6 +896,29 @@ impl RotatableKeyPair {
       // Given one since it was loaded.
       self.keys.store(Arc::new(on_disk));
       return Ok(false);
+    }
+    // Where Docker puts secrets, whatever the mode: Compose copies a
+    // secret there with the `mode` of the compose file, a writable
+    // one too, and root writes it either way.
+    if under_docker_secrets(path) {
+      return Err(anyhow!(
+        "The private key file at {path:?} is under {DOCKER_SECRETS}/, where Docker puts secrets, so it is left as it is, whatever its mode: it may be a copy of a secret, and the next copy would come without the post-quantum key. For a post-quantum key, keep the private key in a file which persists, outside {DOCKER_SECRETS}/, and give its owner write permission (`chmod u+w`): the next start adds it"
+      ));
+    }
+    // Elsewhere by the mode, as a write doesn't tell: root writes
+    // such a file too, and a write which replaces it only needs the
+    // directory.
+    let permissions = std::fs::metadata(path)
+      .with_context(|| {
+        format!(
+          "Failed to read the permissions of the private key file at {path:?}"
+        )
+      })?
+      .permissions();
+    if permissions.readonly() {
+      return Err(anyhow!(
+        "The private key file at {path:?} has no write permission, so it is left as it is: it may be a copy of a secret, and the next copy would come without the post-quantum key. For a post-quantum key, keep the private key in a file which persists and give its owner write permission (`chmod u+w`): the next start adds it"
+      ));
     }
     let private = current.private.with_post_quantum_key(pki_kind)?;
     if let Err(e) = private.write_pem_sync(path) {
@@ -914,6 +982,22 @@ impl RotatableKeyPair {
   /// attributes this version doesn't read (see [Pkcs8PrivateKey])
   /// is an error, and left as it is: it is a key, which whoever
   /// wrote it may have registered.
+  ///
+  /// A key file under `/run/secrets/`, where Docker puts secrets, is
+  /// not rotated, whatever its mode, also by root: an error naming
+  /// the case, before anything is written or removed (here and in
+  /// [Self::rotate]). It may be a copy of a secret: Docker Compose
+  /// copies a secret from `environment:` into the container each time
+  /// it starts it, to `/run/secrets/<name>` unless its `target` is
+  /// another absolute path. The next copy would bring back the
+  /// previous key, which the other side no longer accepts once the
+  /// rotation is done: the host would be locked out. The way out is
+  /// for the operator to rotate the secret itself, or to keep the key
+  /// file in a place which persists. A copy elsewhere (such a secret
+  /// with another `target`) is not told apart, and is rotated.
+  /// [Self::finish_rotation] still removes a retired key which an
+  /// earlier version left there; a candidate it left
+  /// (`<path>.next`) is for the operator to remove.
   pub fn begin_rotation(&self) -> anyhow::Result<KeyRotation<'_>> {
     let pki_kind = self.pki_kind;
     let Some(path) = self.path.as_deref() else {
@@ -921,6 +1005,7 @@ impl RotatableKeyPair {
         "The private key is not file backed, so it cannot be rotated"
       );
     };
+    check_rotation_outside_docker_secrets(path)?;
     let guard = RotationGuard::acquire(&self.rotating)?;
     let old_path = sibling(path, OLD_SUFFIX);
     let unfinished = || {
@@ -1159,6 +1244,42 @@ impl RotatableKeyPair {
     }
     remove_file_if_exists(&old_path)
   }
+}
+
+/// Where Docker puts the secrets of a container: Docker Compose
+/// (a secret's default `target`) and Swarm services.
+const DOCKER_SECRETS: &str = "/run/secrets";
+
+/// Whether the key file at `path` (resolved, see [resolve_key_file])
+/// is under [DOCKER_SECRETS], whose files no rotation writes
+/// ([check_rotation_outside_docker_secrets]) and
+/// [RotatableKeyPair::add_post_quantum_key] leaves as they are: they
+/// may be copies of secrets, which come again as the secret is,
+/// without the new key. By the path's components: `/run/secrets2` is
+/// another directory. No mount tells a copy from another file: Docker
+/// Compose writes one into the container's own files with Docker's
+/// archive api, before it starts the container.
+fn under_docker_secrets(path: &Path) -> bool {
+  path.starts_with(DOCKER_SECRETS)
+}
+
+/// Refuses a rotation of the key file at `path` (resolved) under
+/// [DOCKER_SECRETS], before it writes anything: no candidate, no
+/// retired key, no public key file. The file may be a copy of a
+/// secret, which Docker Compose writes again each time it starts the
+/// container (a secret from `environment:`, whatever its `mode`, and
+/// root writes it either way). The copy would bring back the previous
+/// key, which the other side no longer accepts once the rotation is
+/// done, and the host would be locked out.
+fn check_rotation_outside_docker_secrets(
+  path: &Path,
+) -> anyhow::Result<()> {
+  if under_docker_secrets(path) {
+    return Err(anyhow!(
+      "The private key file at {path:?} is under {DOCKER_SECRETS}/, where Docker puts secrets, so it is not rotated: it may be a copy of a secret, and the next copy would bring back the previous key, which the other side no longer accepts after the rotation. Rotate the secret itself (put a new private key in it and register its public key in place of the previous one), or keep the private key in a file which persists, outside {DOCKER_SECRETS}/, to rotate it"
+    ));
+  }
+  Ok(())
 }
 
 /// An exclusive lock on the key file at `path`, held until the

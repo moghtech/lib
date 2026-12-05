@@ -31,6 +31,18 @@ fn tamper(signature: &str, index: usize) -> String {
   BASE64.encode(&bytes)
 }
 
+/// The bytes of the base64 `text` in another text: the first `head`
+/// of them encoded on their own, then the rest. Unless `head` is a
+/// multiple of 3, there is padding in the middle.
+pub(super) fn padded_in_the_middle(
+  text: &str,
+  head: usize,
+) -> String {
+  let bytes = BASE64.decode(text.as_bytes()).unwrap();
+  let (head, rest) = bytes.split_at(head);
+  BASE64.encode(head) + &BASE64.encode(rest)
+}
+
 #[test]
 fn signature_verifies_with_the_public_key_alone() {
   let client = EncodedKeyPair::generate(PkiKind::Signature).unwrap();
@@ -239,7 +251,11 @@ fn signature_rejects_a_non_canonical_s() {
 
 /// Nor does the base64 have a second form: the last character of a
 /// 64 byte signature carries 4 unused bits, which must be zero, and
-/// the padding is required.
+/// the padding is required, at the end alone. A decoder which reads
+/// padding in the middle too (as data-encoding does: the text is
+/// pieces encoded one by one to it) has 253 texts of 88 characters
+/// for each signature, and whoever saw one can send it again as a
+/// signature nobody has seen.
 #[test]
 fn signature_has_one_base64_form() {
   let client = EncodedKeyPair::generate(PkiKind::Signature).unwrap();
@@ -259,7 +275,27 @@ fn signature_has_one_base64_form() {
   };
   let aliased = format!("{}{alias}==", &data[..85]);
   assert_ne!(aliased, signature);
-  for wrong in [aliased, data.to_string(), format!("{data}=")] {
+  let mut wrong = vec![aliased, data.to_string(), format!("{data}=")];
+  for head in (1..64).filter(|head| head % 3 != 0) {
+    let padded = padded_in_the_middle(&signature, head);
+    // The same bytes, and no longer.
+    assert_eq!(padded.len(), signature.len());
+    assert_eq!(
+      BASE64.decode(padded.as_bytes()).unwrap(),
+      BASE64.decode(signature.as_bytes()).unwrap()
+    );
+    wrong.push(padded);
+  }
+  // Padding in two groups, and none at the end.
+  let bytes = BASE64.decode(signature.as_bytes()).unwrap();
+  wrong.push(
+    BASE64.encode(&bytes[..2])
+      + &BASE64.encode(&bytes[2..4])
+      + &BASE64.encode(&bytes[4..]),
+  );
+  for wrong in wrong {
+    assert_ne!(wrong, signature);
+    assert!(!signature::well_formed(&wrong), "{wrong}");
     assert!(
       signature::verify(&client.public, message, &wrong).is_err(),
       "{wrong}"
@@ -914,6 +950,15 @@ mod hybrid_signature {
       (BASE64.encode(&[0u8; 3374]), "3374 bytes"),
       (BASE64.encode(&[0u8; 3375]), "3375 bytes, 4500 characters"),
       (trailing_bits, "bits past the last byte"),
+      (
+        padded_in_the_middle(&signature, 1),
+        "padding after the first group",
+      ),
+      // 88 and 4412 characters, which are 4500 too.
+      (
+        padded_in_the_middle(&signature, 64),
+        "the two signatures encoded one by one",
+      ),
       (signature.replace('+', "-"), "the url safe alphabet"),
       (format!(" {}", &signature[1..]), "a space"),
       (format!("{}\n", &signature[..4499]), "a line break"),

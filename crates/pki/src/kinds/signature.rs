@@ -21,7 +21,10 @@ use data_encoding::BASE64;
 use ed25519_dalek::Signer as _;
 use zeroize::Zeroizing;
 
-use crate::{PkiKind, key::Pkcs8PrivateKey, key::SpkiPublicKey};
+use crate::{
+  PkiKind,
+  key::{Pkcs8PrivateKey, SpkiPublicKey, decode_canonical_base64},
+};
 
 /// The order of the Ed25519 base point, little endian:
 /// 2^252 + 27742317777372353535851937790883648493.
@@ -72,8 +75,7 @@ pub fn verify(
     ed25519_dalek::VerifyingKey::from_bytes(&public_key)
       .map_err(|_| anyhow!("Invalid public key"))?;
 
-  let signature = BASE64
-    .decode(signature.as_bytes())
+  let signature = decode_canonical_base64(signature)
     .context("Failed to base64 decode signature")?;
   let signature: [u8; 64] =
     signature.as_slice().try_into().map_err(|_| {
@@ -101,8 +103,7 @@ pub fn verify(
 /// it.
 pub fn well_formed(signature: &str) -> bool {
   signature.len() == 88
-    && BASE64
-      .decode(signature.as_bytes())
+    && decode_canonical_base64(signature)
       .is_ok_and(|signature| signature.len() == 64)
 }
 
@@ -147,7 +148,7 @@ pub mod hybrid {
 
   use crate::{
     PkiKind,
-    key::{Pkcs8PrivateKey, SpkiPublicKey},
+    key::{Pkcs8PrivateKey, SpkiPublicKey, decode_canonical_base64},
     pq::{self, HybridPublicKey, PqPublicKey, PqSigningKey},
   };
 
@@ -277,8 +278,7 @@ pub mod hybrid {
         signature.len()
       ));
     }
-    let signature = BASE64
-      .decode(signature.as_bytes())
+    let signature = decode_canonical_base64(signature)
       .context("Failed to base64 decode signature")?;
     if signature.len() != SIGNATURE_LEN {
       return Err(anyhow!(
@@ -300,8 +300,7 @@ pub mod hybrid {
   /// whether it verifies, see [super::well_formed].
   pub fn well_formed(signature: &str) -> bool {
     signature.len() == ENCODED_SIGNATURE_LEN
-      && BASE64
-        .decode(signature.as_bytes())
+      && decode_canonical_base64(signature)
         .is_ok_and(|signature| signature.len() == SIGNATURE_LEN)
   }
 }

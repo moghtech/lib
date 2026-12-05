@@ -169,6 +169,18 @@ a malformed one.
   points: the link stays, the file it points to holds the new key,
   and the rotation files and the public key file are written beside
   that file. A file it points to named `*.pub` is refused.
+  A key file under `/run/secrets/` (by its resolved path), where
+  Docker puts secrets, is not rotated, whatever its mode, also by
+  root: `rotate` and `begin_rotation` refuse it, before anything is
+  written. It may be a copy of a secret, which Docker Compose writes
+  again each time it starts the container (a secret from
+  `environment:`), and the copy would bring back the previous key,
+  which the other side no longer accepts once the rotation is done.
+  The error says the way out: rotate the secret itself (a new private
+  key in it, its public key registered in place of the previous one),
+  or keep the key file where it persists. A copy elsewhere is not told
+  apart. `finish_rotation` still removes a retired key which an
+  earlier version left there.
 
 ## Post-quantum keys
 
@@ -189,23 +201,39 @@ both: whoever broke one of the two algorithms still fails the other.
   `EncodedKeyPair::generate` makes such keys, and so does every
   rotation. `RotatableKeyPair::add_post_quantum_key` gives one to the
   key file of a key from before 4.2: the X25519 key and its public key
-  stay the same. Processes which share the key file end up on one
-  ML-DSA-65 key, also when they start together: the key file is read
-  and written under an exclusive lock on it (`flock`), and whoever
-  comes second takes the key the first one wrote. Without the lock
-  (on other platforms than unix, and on a filesystem which doesn't
-  lock) two processes which add the key at the same moment can each
-  write one, of which the file keeps the last. The key file is
-  written like in a rotation: replaced by a new file, or in place
-  where it can't be replaced (a single file mount), which a power
-  loss during the write can damage, and here there is no second copy
-  of the key on disk.
+  stay the same. A key file which may be a copy of a secret is left as
+  it is, with an error, also by root: one under `/run/secrets/`, where
+  Docker puts secrets, whatever its mode, and elsewhere one without
+  write permission for anyone (`0400`, `0444`). Docker Compose copies
+  a secret from `environment:` into the container each time it starts
+  it (to `/run/secrets/<name>` unless its `target` is another absolute
+  path, with the `mode` of the compose file, `0444` without one), so
+  each copy would get another ML-DSA-65 key, which whoever pinned the
+  one before refuses. A copy elsewhere which has write permission (such
+  a secret with a `target` and a writable `mode`, or a tool which
+  writes the key file again) is not told apart: give whatever makes it
+  the key file as it is once it has its ML-DSA-65 key.
+  Processes which share the key file end up on one ML-DSA-65 key, also
+  when they start together: the key file is read and written under an
+  exclusive lock on it (`flock`), and whoever comes second takes the
+  key the first one wrote. Without the lock (on other platforms than
+  unix, and on a filesystem which doesn't lock) two processes which
+  add the key at the same moment can each write one, of which the file
+  keeps the last. The key file is written like in a rotation: replaced
+  by a new file, or in place where it can't be replaced (a single file
+  mount), which a power loss during the write can damage, and here
+  there is no second copy of the key on disk.
   `openssl pkey` reads such a file as the X25519 key it is, and
-  `openssl pkey -in key -out key` gives back the X25519 key alone. An
-  older mogh_pki doesn't know the ML-DSA-65 key: 4.1 reads the key
-  file as the X25519 key alone, without a word of what it left out,
-  and mogh_pki 1 (Komodo v2.3) refuses it (`Private key must be 32
-  characters or less, or pkcs8 encoded`).
+  `openssl pkey -in key -out key.plain` writes the X25519 key alone to
+  a new file. Never write to the key file itself: some versions of
+  openssl (3.0.2, for one) empty it before they read it, and the key
+  is lost. `cp key.plain key` then puts the new one in place with the
+  owner and mode of the key file (`mv` would leave the key file to
+  whoever ran openssl, `0600`). An older mogh_pki doesn't know the
+  ML-DSA-65 key: 4.1 reads the key file as the X25519 key alone,
+  without a word of what it left out, and mogh_pki 1 (Komodo v2.3)
+  refuses it (`Private key must be 32 characters or less, or pkcs8
+  encoded`).
 - `pq::HybridPublicKey` is what the other side keeps: the public key
   as before, alone or followed by `.` and the fingerprint of the
   ML-DSA-65 public key (the base64 SHA-256 of its spki der), 105

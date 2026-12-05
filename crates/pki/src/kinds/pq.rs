@@ -48,7 +48,10 @@ use aws_lc_rs::{
 use data_encoding::BASE64;
 use zeroize::Zeroizing;
 
-use crate::{PkiKind, key::SpkiPublicKey};
+use crate::{
+  PkiKind,
+  key::{SpkiPublicKey, decode_canonical_base64},
+};
 
 /// The length of an ML-DSA-65 seed: the private key, as it is kept.
 pub const SEED_LEN: usize = 32;
@@ -316,8 +319,7 @@ impl PqFingerprint {
   /// key proves it).
   pub fn parse(fingerprint: &str) -> anyhow::Result<Self> {
     let well_formed = fingerprint.len() == Self::ENCODED_LEN
-      && BASE64
-        .decode(fingerprint.as_bytes())
+      && decode_canonical_base64(fingerprint)
         .is_ok_and(|bytes| bytes.len() == 32);
     if !well_formed {
       return Err(anyhow!(

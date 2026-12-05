@@ -1,7 +1,7 @@
 [package]
 name = "mogh_pki"
 description = "Public key identification utilities using Ed25519 signatures and Noise handshakes"
-version = "4.2.0"
+version = "4.2.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

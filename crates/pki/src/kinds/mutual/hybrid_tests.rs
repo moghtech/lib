@@ -40,6 +40,28 @@ const NO_KEY_PROOF: &[u8] = &[0];
 /// What a proof is authenticated with.
 const PROOF_AD: &[u8] = &[2];
 
+/// The proof of a side with an ML-DSA-65 key: the key, and what it
+/// signed, which is the text of the side's role followed by the
+/// handshake hash. The tests write the text out, not the constants
+/// of the handshake: the other side may run another version, which
+/// has to sign and check the same.
+#[track_caller]
+fn assert_proves(
+  proof: &[u8],
+  keys: &EncodedKeyPair,
+  role: &str,
+  handshake_hash: &[u8],
+) {
+  assert_eq!(proof.len(), 1 + 1974 + 3309);
+  assert_eq!(proof[0], 1);
+  let (key, signature) = proof[1..].split_at(1974);
+  let key = PqPublicKey::from_der(key).unwrap();
+  let expected = keys.hybrid_public_key(PkiKind::Mutual).unwrap();
+  assert_eq!(expected.post_quantum, Some(key.fingerprint()));
+  let signed = [role.as_bytes(), handshake_hash].concat();
+  key.verify(&signed, signature).unwrap();
+}
+
 /// The five messages of a handshake.
 fn finish(
   initiator: &mut HybridNoiseHandshake,
@@ -470,13 +492,18 @@ fn the_responder_mixes_the_ml_kem_secret_in() {
 
     // The proofs are the first Noise transport message of each
     // direction, authenticated as a proof.
+    let handshake_hash = raw.get_handshake_hash().to_vec();
     let mut raw = raw.into_transport_mode().unwrap();
     let m4 = responder.next_message().unwrap();
     let read = raw
       .read_message_with_additional_data(PROOF_AD, &m4, &mut buf)
       .unwrap();
-    assert_eq!(read, 1 + 1974 + 3309);
-    assert_eq!(buf[0], 1);
+    assert_proves(
+      &buf[..read],
+      &server,
+      "mogh_pki hybrid handshake v1, responder: ",
+      &handshake_hash,
+    );
     let written = raw
       .write_message_with_additional_data(
         PROOF_AD,
@@ -550,6 +577,7 @@ fn the_initiator_mixes_the_ml_kem_secret_in() {
     }
     assert_eq!(read.unwrap(), 0);
 
+    let handshake_hash = raw.get_handshake_hash().to_vec();
     let mut raw = raw.into_transport_mode().unwrap();
     let written = raw
       .write_message_with_additional_data(
@@ -567,7 +595,12 @@ fn the_initiator_mixes_the_ml_kem_secret_in() {
     let read = raw
       .read_message_with_additional_data(PROOF_AD, &m5, &mut buf)
       .unwrap();
-    assert_eq!(read, 1 + 1974 + 3309);
+    assert_proves(
+      &buf[..read],
+      &client,
+      "mogh_pki hybrid handshake v1, initiator: ",
+      &handshake_hash,
+    );
     let mut session = initiator.into_session().unwrap();
     let sealed = session.seal(b"hello").unwrap();
     let read = raw

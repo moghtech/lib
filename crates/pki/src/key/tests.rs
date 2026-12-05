@@ -3690,6 +3690,269 @@ fn a_candidate_with_unread_attributes_is_left_as_it_is() {
   std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Where Docker puts secrets is told by the resolved path's
+/// components, whatever the file.
+#[test]
+fn docker_secrets_are_told_by_the_path() {
+  use super::under_docker_secrets;
+  use std::path::Path;
+
+  for path in ["/run/secrets/core_key", "/run/secrets/keys/core.key"]
+  {
+    assert!(under_docker_secrets(Path::new(path)), "{path}");
+  }
+  for path in [
+    "/run/core.key",
+    "/run/secrets2/core.key",
+    "/run/secrets.key",
+    "/etc/komodo/keys/core.key",
+    // As resolved: where /var/run is a link to /run (Debian, Alpine)
+    // this is /run/secrets/core.key, else Docker never put it there.
+    "/var/run/secrets/core.key",
+    "/config/run/secrets/core.key",
+  ] {
+    assert!(!under_docker_secrets(Path::new(path)), "{path}");
+  }
+}
+
+/// Where Docker puts secrets, as the tests know it: the real path,
+/// which [tmpfs_over_run] makes in a namespace of the test's own.
+#[cfg(target_os = "linux")]
+const RUN_SECRETS: &str = "/run/secrets";
+
+/// Env var marking the process as running in the user and mount
+/// namespace which [run_with_a_tmpfs_over_run] sets up, naming a
+/// scratch directory outside `/run`.
+#[cfg(target_os = "linux")]
+const RUN_SECRETS_TEST_DIR: &str = "MOGH_PKI_RUN_SECRETS_TEST_DIR";
+
+/// Runs the ignored test `test` (its full name) as root of a new user
+/// and mount namespace, where [tmpfs_over_run] mounts a tmpfs over
+/// `/run`: real files at the real `/run/secrets/` path, which no other
+/// process sees. Skipped where unshare or user namespaces aren't
+/// available.
+#[cfg(target_os = "linux")]
+fn run_with_a_tmpfs_over_run(test: &str) {
+  let dir = scratch_dir("run_secrets");
+  let output = std::process::Command::new("unshare")
+    .args(["--user", "--map-root-user", "--mount", "--"])
+    .arg(std::env::current_exe().unwrap())
+    .args([
+      "--exact",
+      test,
+      "--ignored",
+      "--nocapture",
+      "--test-threads=1",
+    ])
+    .env(RUN_SECRETS_TEST_DIR, &dir)
+    .output();
+  let _ = std::fs::remove_dir_all(&dir);
+  let output = match output {
+    Ok(output) => output,
+    Err(e) => {
+      eprintln!("Can't run unshare, skipping: {e}");
+      return;
+    }
+  };
+  let stdout = String::from_utf8_lossy(&output.stdout);
+  let stderr = String::from_utf8_lossy(&output.stderr);
+  if !output.status.success() && stdout.is_empty() {
+    eprintln!("No user namespaces, skipping: {stderr}");
+    return;
+  }
+  assert!(
+    output.status.success()
+      && stdout.contains("1 passed")
+      && !stdout.contains("skipping")
+      && !stderr.contains("skipping"),
+    "{stdout}\n{stderr}"
+  );
+}
+
+/// In the namespace of [run_with_a_tmpfs_over_run]: mounts a tmpfs
+/// over `/run`, as a container has its own, and makes
+/// [RUN_SECRETS] there, owned by root. The scratch directory outside
+/// `/run`, or `None` (skipping) when not run there.
+#[cfg(target_os = "linux")]
+fn tmpfs_over_run() -> Option<std::path::PathBuf> {
+  use std::os::unix::fs::MetadataExt as _;
+
+  let Some(dir) = std::env::var_os(RUN_SECRETS_TEST_DIR) else {
+    eprintln!("Not in a mount namespace, skipping");
+    return None;
+  };
+  let status = std::process::Command::new("mount")
+    .args(["-t", "tmpfs", "tmpfs", "/run"])
+    .status()
+    .unwrap();
+  assert!(status.success());
+  std::fs::create_dir(RUN_SECRETS).unwrap();
+  // Root, which writes each file there whatever its mode.
+  assert_eq!(std::fs::metadata(RUN_SECRETS).unwrap().uid(), 0);
+  Some(dir.into())
+}
+
+/// A rotation refuses a key file under `/run/secrets/`, whatever its
+/// mode, by root too, before it writes or removes anything: Docker
+/// Compose copies a secret from `environment:` there each time it
+/// starts the container, and the copy would bring back the previous
+/// key, which the other side no longer accepts after the rotation.
+/// Runs [rotation_under_run_secrets_in_namespace] with real files at
+/// the real path ([run_with_a_tmpfs_over_run]).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_rotation_refuses_a_key_file_under_run_secrets() {
+  run_with_a_tmpfs_over_run(
+    "key::tests::rotation_under_run_secrets_in_namespace",
+  );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "run in a user and mount namespace by a_rotation_refuses_a_key_file_under_run_secrets"]
+async fn rotation_under_run_secrets_in_namespace() {
+  use std::{
+    ffi::OsString,
+    os::unix::fs::{MetadataExt as _, PermissionsExt as _},
+    path::Path,
+  };
+
+  use super::RotatableKeyPair;
+
+  let Some(dir) = tmpfs_over_run() else {
+    return;
+  };
+  let secrets = Path::new(RUN_SECRETS);
+  let set_mode = |path: &Path, mode: u32| {
+    std::fs::set_permissions(
+      path,
+      std::fs::Permissions::from_mode(mode),
+    )
+    .unwrap()
+  };
+  let load = |pki_kind: PkiKind, path: &Path| {
+    RotatableKeyPair::from_private_key_spec(
+      pki_kind,
+      &format!("file:{}", path.display()),
+    )
+    .unwrap()
+  };
+  let refused = |e: anyhow::Error, path: &Path| {
+    let e = format!("{e:#}");
+    assert!(
+      e.contains(&format!(
+        "The private key file at {path:?} is under /run/secrets/, where Docker puts secrets, so it is not rotated"
+      )),
+      "{e}"
+    );
+    // What to do about it.
+    assert!(e.contains("Rotate the secret itself"), "{e}");
+    assert!(e.contains("outside /run/secrets/"), "{e}");
+  };
+  let listing = || {
+    let mut names = std::fs::read_dir(secrets)
+      .unwrap()
+      .map(|entry| entry.unwrap().file_name())
+      .collect::<Vec<OsString>>();
+    names.sort();
+    names
+  };
+
+  for pki_kind in KINDS {
+    // A writable copy, as a compose file may give, and the default.
+    for mode in [0o600, 0o444] {
+      let path = secrets.join("test.key");
+      let keys = EncodedKeyPair::generate(pki_kind).unwrap();
+      keys.private.write_pem_sync(&path).unwrap();
+      set_mode(&path, mode);
+      let pair = load(pki_kind, &path);
+      let names = listing();
+      let contents = std::fs::read(&path).unwrap();
+      let before = std::fs::metadata(&path).unwrap();
+
+      refused(pair.rotate().await.unwrap_err(), &path);
+      let Err(e) = pair.begin_rotation() else {
+        panic!("A rotation began under /run/secrets");
+      };
+      refused(e, &path);
+
+      // Nothing written or removed (no candidate, retired key or
+      // public key file), and memory keeps the key.
+      assert_eq!(listing(), names);
+      assert_eq!(std::fs::read(&path).unwrap(), contents);
+      let after = std::fs::metadata(&path).unwrap();
+      assert_eq!(after.ino(), before.ino());
+      assert_eq!(after.mtime(), before.mtime());
+      assert_eq!(after.mtime_nsec(), before.mtime_nsec());
+      assert_eq!(after.mode() & 0o7777, mode);
+      assert_eq!(pair.load().public, keys.public);
+      assert!(!pair.rotation_pending());
+
+      // Reached by a symlink from elsewhere: the file it points to
+      // is what counts.
+      let link = dir.join("link.key");
+      std::os::unix::fs::symlink(&path, &link).unwrap();
+      let linked = load(pki_kind, &link);
+      refused(linked.rotate().await.unwrap_err(), &path);
+      let Err(e) = linked.begin_rotation() else {
+        panic!("A rotation began under /run/secrets by a link");
+      };
+      refused(e, &path);
+      assert_eq!(std::fs::read(&path).unwrap(), contents);
+      assert_eq!(listing(), names);
+      std::fs::remove_file(link).unwrap();
+
+      // A retired key an earlier version left there is still
+      // removed: finishing writes nothing.
+      let old = secrets.join("test.key.old");
+      EncodedKeyPair::generate(pki_kind)
+        .unwrap()
+        .private
+        .write_pem_sync(&old)
+        .unwrap();
+      assert!(pair.retired().unwrap().is_some());
+      pair.finish_rotation().unwrap();
+      assert!(!old.exists());
+
+      for name in listing() {
+        std::fs::remove_file(secrets.join(name)).unwrap();
+      }
+    }
+  }
+
+  // Elsewhere such a file rotates: beside the directory, and in one
+  // whose name only starts the same.
+  for parent in ["/run", "/run/secrets2"] {
+    let parent = Path::new(parent);
+    std::fs::create_dir_all(parent).unwrap();
+    for (i, pki_kind) in KINDS.into_iter().enumerate() {
+      let path = parent.join(format!("test{i}.key"));
+      EncodedKeyPair::generate(pki_kind)
+        .unwrap()
+        .private
+        .write_pem_sync(&path)
+        .unwrap();
+      set_mode(&path, 0o600);
+      let pair = load(pki_kind, &path);
+      let rotated = pair.rotate().await.unwrap();
+      assert_eq!(
+        EncodedKeyPair::from_file(pki_kind, &path).unwrap().public,
+        rotated,
+        "{path:?}"
+      );
+      let rotation = pair.begin_rotation().unwrap();
+      let candidate = rotation.candidate().public.clone();
+      rotation.commit().unwrap();
+      assert_eq!(
+        EncodedKeyPair::from_file(pki_kind, &path).unwrap().public,
+        candidate,
+        "{path:?}"
+      );
+      pair.finish_rotation().unwrap();
+    }
+  }
+}
+
 /// What needs the ML-DSA-65 key itself: the `hybrid` feature.
 #[cfg(feature = "hybrid")]
 mod post_quantum {
@@ -4099,6 +4362,231 @@ mod post_quantum {
     std::fs::remove_dir_all(dir).unwrap();
   }
 
+  /// A key file without write permission for anyone is left as it
+  /// is, by root too, which could write it: a Docker Compose secret
+  /// from `environment:` is such a file (0444), and each container
+  /// gets a new copy of it. Each copy would get an ML-DSA-65 key of
+  /// its own, which whoever pinned the one before refuses.
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn add_post_quantum_key_leaves_a_file_without_write_permission()
+   {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let dir = scratch_dir("add_post_quantum_key_no_write_permission");
+    let set_mode = |path: &std::path::Path, mode: u32| {
+      std::fs::set_permissions(
+        path,
+        std::fs::Permissions::from_mode(mode),
+      )
+      .unwrap()
+    };
+    let refused = |pair: &RotatableKeyPair,
+                   path: &std::path::Path| {
+      let err = pair.add_post_quantum_key().unwrap_err();
+      let err = format!("{err:#}");
+      assert!(
+        err.contains(&format!(
+          "The private key file at {path:?} has no write permission"
+        )),
+        "{err}"
+      );
+      // What to do about it.
+      assert!(err.contains("`chmod u+w`"), "{err}");
+    };
+
+    // The directory can be written, so an owner who isn't root
+    // could replace the file as well.
+    for mode in [0o444, 0o440, 0o400] {
+      let (pair, path, classical) = classical_pair(&dir);
+      set_mode(&path, mode);
+      let contents = std::fs::read(&path).unwrap();
+      let before = std::fs::metadata(&path).unwrap();
+
+      refused(&pair, &path);
+
+      // The same file, and memory has the key it holds.
+      let after = std::fs::metadata(&path).unwrap();
+      assert_eq!(std::fs::read(&path).unwrap(), contents);
+      assert_eq!(after.ino(), before.ino());
+      assert_eq!(after.mtime_nsec(), before.mtime_nsec());
+      assert_eq!(after.mode() & 0o7777, mode);
+      assert!(pair.load().private == classical.private);
+
+      // Reached by a symlink, which has permissions of its own.
+      let link = dir.join("link.key");
+      std::os::unix::fs::symlink(&path, &link).unwrap();
+      let linked = RotatableKeyPair::from_private_key_spec(
+        PkiKind::Mutual,
+        &format!("file:{}", link.display()),
+      )
+      .unwrap();
+      refused(&linked, &path);
+      assert_eq!(std::fs::read(&path).unwrap(), contents);
+      std::fs::remove_file(link).unwrap();
+
+      // The post-quantum key the file was given meanwhile is taken
+      // over: nothing has to be written for it.
+      let upgraded = classical
+        .private
+        .with_post_quantum_key(PkiKind::Mutual)
+        .unwrap();
+      upgraded.write_pem_sync(&path).unwrap();
+      assert_eq!(
+        std::fs::metadata(&path).unwrap().mode() & 0o7777,
+        mode
+      );
+      assert!(!pair.add_post_quantum_key().unwrap());
+      assert!(pair.load().private == upgraded);
+      std::fs::remove_file(&path).unwrap();
+
+      // Only adding the key is held back: a rotation replaces the
+      // key on purpose, and writes the file as before.
+      let (pair, path, classical) = classical_pair(&dir);
+      set_mode(&path, mode);
+      refused(&pair, &path);
+      pair.rotate().await.unwrap();
+      let rotated = pair.load().clone();
+      assert_ne!(rotated.public, classical.public);
+      assert!(rotated.private.carries_post_quantum_key());
+      assert!(
+        Pkcs8PrivateKey::from_file(PkiKind::Mutual, &path).unwrap()
+          == rotated.private
+      );
+      std::fs::remove_file(&path).unwrap();
+
+      // With write permission, the next try adds it.
+      let (pair, path, _) = classical_pair(&dir);
+      set_mode(&path, mode);
+      refused(&pair, &path);
+      set_mode(&path, mode | 0o200);
+      assert!(pair.add_post_quantum_key().unwrap());
+      assert!(pair.load().private.carries_post_quantum_key());
+      std::fs::remove_file(&path).unwrap();
+    }
+
+    std::fs::remove_dir_all(dir).unwrap();
+  }
+
+  /// A key file under `/run/secrets/` is left as it is whatever its
+  /// mode, by root too: Docker Compose copies a secret from
+  /// `environment:` there each time it starts the container, with
+  /// the `mode` of the compose file. A writable copy (`mode: 0600`)
+  /// comes again without the ML-DSA-65 key just as a `0444` one does.
+  /// Runs [add_post_quantum_key_under_run_secrets_in_namespace] as
+  /// root of a new user and mount namespace with a tmpfs over `/run`
+  /// ([run_with_a_tmpfs_over_run]), so the files are real ones at the
+  /// real path.
+  #[cfg(target_os = "linux")]
+  #[test]
+  fn add_post_quantum_key_leaves_a_key_file_under_run_secrets() {
+    run_with_a_tmpfs_over_run(
+      "key::tests::post_quantum::add_post_quantum_key_under_run_secrets_in_namespace",
+    );
+  }
+
+  #[cfg(target_os = "linux")]
+  #[test]
+  #[ignore = "run in a user and mount namespace by add_post_quantum_key_leaves_a_key_file_under_run_secrets"]
+  fn add_post_quantum_key_under_run_secrets_in_namespace() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::path::Path;
+
+    let Some(dir) = tmpfs_over_run() else {
+      return;
+    };
+    let secrets = Path::new(RUN_SECRETS);
+
+    let set_mode = |path: &Path, mode: u32| {
+      std::fs::set_permissions(
+        path,
+        std::fs::Permissions::from_mode(mode),
+      )
+      .unwrap()
+    };
+    let refused = |pair: &RotatableKeyPair, path: &Path| {
+      let err = pair.add_post_quantum_key().unwrap_err();
+      let err = format!("{err:#}");
+      assert!(
+        err.contains(&format!(
+          "The private key file at {path:?} is under /run/secrets/, where Docker puts secrets, so it is left as it is, whatever its mode"
+        )),
+        "{err}"
+      );
+      // What to do about it.
+      assert!(err.contains("outside /run/secrets/"), "{err}");
+    };
+
+    // Writable modes, as a compose file may give, and its default
+    // (0444), which is told as this case too.
+    for mode in [0o600, 0o644, 0o640, 0o700, 0o444] {
+      let (pair, path, classical) = classical_pair(secrets);
+      assert_eq!(path, secrets.join("test.key"));
+      set_mode(&path, mode);
+      let contents = std::fs::read(&path).unwrap();
+      let before = std::fs::metadata(&path).unwrap();
+
+      refused(&pair, &path);
+
+      // The same file, and memory has the key it holds.
+      let after = std::fs::metadata(&path).unwrap();
+      assert_eq!(std::fs::read(&path).unwrap(), contents);
+      assert_eq!(after.ino(), before.ino());
+      assert_eq!(after.mtime(), before.mtime());
+      assert_eq!(after.mtime_nsec(), before.mtime_nsec());
+      assert_eq!(after.mode() & 0o7777, mode);
+      assert!(pair.load().private == classical.private);
+      assert!(!pair.load().private.carries_post_quantum_key());
+
+      // Reached by a symlink from elsewhere: the file it points to
+      // is what counts.
+      let link = dir.join("link.key");
+      std::os::unix::fs::symlink(&path, &link).unwrap();
+      let linked = RotatableKeyPair::from_private_key_spec(
+        PkiKind::Mutual,
+        &format!("file:{}", link.display()),
+      )
+      .unwrap();
+      refused(&linked, &path);
+      assert_eq!(std::fs::read(&path).unwrap(), contents);
+      std::fs::remove_file(link).unwrap();
+
+      // A secret which holds the key with its ML-DSA-65 key is used
+      // as it is: nothing has to be written.
+      classical
+        .private
+        .with_post_quantum_key(PkiKind::Mutual)
+        .unwrap()
+        .write_pem_sync(&path)
+        .unwrap();
+      let hybrid = RotatableKeyPair::from_private_key_spec(
+        PkiKind::Mutual,
+        &format!("file:{}", path.display()),
+      )
+      .unwrap();
+      assert!(hybrid.load().private.carries_post_quantum_key());
+      assert!(!hybrid.add_post_quantum_key().unwrap());
+
+      std::fs::remove_file(&path).unwrap();
+      std::fs::remove_file(path.with_extension("pub")).unwrap();
+    }
+
+    // Elsewhere a writable key file gets the key: beside the
+    // directory, and in one whose name only starts the same.
+    for parent in ["/run", "/run/secrets2"] {
+      let parent = Path::new(parent);
+      std::fs::create_dir_all(parent).unwrap();
+      let (pair, path, _) = classical_pair(parent);
+      set_mode(&path, 0o600);
+      assert!(pair.add_post_quantum_key().unwrap(), "{parent:?}");
+      assert!(
+        Pkcs8PrivateKey::from_file(PkiKind::Mutual, &path)
+          .unwrap()
+          .carries_post_quantum_key()
+      );
+    }
+  }
+
   /// A key file which can't be written (a read only mount): the
   /// error says so, and the pair keeps the key it has.
   #[cfg(unix)]
@@ -4114,9 +4602,11 @@ mod post_quantum {
     }
     let (pair, path, classical) = classical_pair(&dir);
     let before = std::fs::read(&path).unwrap();
+    // Write permission for the group, but not for the owner, who
+    // runs this: the write is tried, and fails.
     std::fs::set_permissions(
       &path,
-      std::fs::Permissions::from_mode(0o400),
+      std::fs::Permissions::from_mode(0o420),
     )
     .unwrap();
     std::fs::set_permissions(
