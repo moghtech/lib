@@ -38,6 +38,7 @@ import {
 } from "../credential-key";
 import { CidrWhitelistCell } from "./cidr-whitelist-input";
 import { ConfirmModal } from "./confirm-modal";
+import { CopyButton } from "./copy-button";
 import { DataTable, DataTableFeatures, SortableHeader } from "./data-table";
 import { EnableSwitch } from "./enable-switch";
 import { ExpiresIn } from "./expires-in";
@@ -61,7 +62,8 @@ export interface CredentialKeysTableProps<T extends CredentialKey> {
   keyColumn: CredentialKeyColumn<T>;
   /** Signing keys: a column after `keyColumn` showing whether each
    * key is enrolled with its post-quantum key (its `post_quantum`,
-   * [PostQuantumStatus]). */
+   * [PostQuantumStatus]), with a button which copies the fingerprint
+   * of an enrolled key. */
   postQuantumColumn?: boolean;
   /** The sortable columns' ids. Default: [CREDENTIAL_KEY_SORT_BY],
    * the rows sorted by the table itself. An app sorting server side
@@ -166,7 +168,7 @@ export function CredentialKeysTable<T extends CredentialKey>({
               id: "post_quantum",
               enableSorting: false,
               cell: ({ row }) => (
-                <PostQuantumStatus fingerprint={row.original.post_quantum} />
+                <PostQuantumCell fingerprint={row.original.post_quantum} />
               ),
             } satisfies CredentialKeyColumn<T>,
           ]
@@ -312,6 +314,31 @@ export function PostQuantumStatus({
         {children ?? (enrolled ? "Enrolled" : "Not enrolled")}
       </Badge>
     </Tooltip>
+  );
+}
+
+/** The table's `postQuantumColumn` cell: the [PostQuantumStatus]
+ * badge, and for an enrolled key a button which copies the
+ * fingerprint of its post-quantum key, as the key column of the apps
+ * copies the public key. Small, as a table cell has little room. */
+function PostQuantumCell({
+  fingerprint,
+}: {
+  fingerprint: string | null | undefined;
+}) {
+  return (
+    <Group gap="xs" wrap="nowrap">
+      <PostQuantumStatus fingerprint={fingerprint} />
+      {/* Only an enrolled key has one (`postQuantumEnrolled`). */}
+      {fingerprint ? (
+        <CopyButton
+          content={fingerprint}
+          label="post-quantum fingerprint"
+          buttonSize="sm"
+          size="0.9rem"
+        />
+      ) : null}
+    </Group>
   );
 }
 

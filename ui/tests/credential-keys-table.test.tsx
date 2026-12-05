@@ -75,6 +75,17 @@ function Table({
 
 const row = (name: string) => screen.getByText(name).closest("tr")!;
 
+/** Gives `target` its own `key` with `value` (eg. a browser api which
+ * jsdom lacks). The function it returns puts back what was there. */
+function stubProperty(target: object, key: string, value: unknown) {
+  const own = Object.getOwnPropertyDescriptor(target, key);
+  Object.defineProperty(target, key, { value, configurable: true });
+  return () => {
+    if (own) Object.defineProperty(target, key, own);
+    else delete (target as Record<string, unknown>)[key];
+  };
+}
+
 describe("CredentialKeysTable", () => {
   it("lists the keys with their status", () => {
     renderWithProviders(<Table />);
@@ -257,6 +268,41 @@ describe("CredentialKeysTable", () => {
     renderWithProviders(<Table />);
     expect(screen.queryByText("Post-Quantum")).toBeNull();
     expect(screen.queryByTestId("post-quantum-status")).toBeNull();
+  });
+
+  it("copies the fingerprint of an enrolled signing key", async () => {
+    const fingerprint = "LGZTg0UHCkNViPgfYef7dxuKnwTCAN2hye+H65uG+LM=";
+    // A secure context with a clipboard: jsdom has neither.
+    const writeText = vi.fn(async (_text: string) => {});
+    const restore = [
+      stubProperty(window, "isSecureContext", true),
+      stubProperty(navigator, "clipboard", { writeText }),
+    ];
+    try {
+      renderWithProviders(
+        <CredentialKeysTable
+          entity="Signing Key"
+          tableKey="test-signing-keys"
+          data={[
+            { ...KEYS[0], post_quantum: fingerprint },
+            { ...KEYS[1], post_quantum: null },
+            KEYS[2],
+          ]}
+          keyColumn={{ header: "Public Key", id: "key", accessorKey: "key" }}
+          postQuantumColumn
+          update={vi.fn(async () => {})}
+          onDelete={vi.fn(async () => {})}
+        />,
+      );
+      const copy = { name: "Copy post-quantum fingerprint" };
+      fireEvent.click(within(row("ci")).getByRole("button", copy));
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith(fingerprint));
+      // A key which is not enrolled has no fingerprint to copy.
+      expect(within(row("laptop")).queryByRole("button", copy)).toBeNull();
+      expect(within(row("No name")).queryByRole("button", copy)).toBeNull();
+    } finally {
+      for (const undo of restore) undo();
+    }
   });
 
   it("shows the post-quantum key of another kind of key in the app's words", async () => {
