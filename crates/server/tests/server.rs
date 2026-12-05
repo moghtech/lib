@@ -1817,11 +1817,10 @@ async fn negotiated_group(
 /// recorded today stays unreadable to a quantum computer later.
 ///
 /// A server takes the first group in its client's list which it
-/// supports, so the client's order decides. The workspace turns the
-/// default features of rustls off, so its `prefer-post-quantum`
-/// feature is named there: without it the aws-lc-rs provider lists
-/// the hybrid group last, and a client built from these crates
-/// (reqwest shares the provider) got plain X25519 from every server.
+/// supports, so the client's order decides. The aws-lc-rs provider
+/// lists the hybrid group first by default: with another order, a
+/// client built from these crates (reqwest shares the provider)
+/// would get plain X25519 from every server.
 #[tokio::test]
 async fn serve_app_tls_prefers_the_post_quantum_key_exchange() {
   use rustls::{NamedGroup, crypto::aws_lc_rs::kx_group};

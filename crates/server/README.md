@@ -94,8 +94,8 @@ The server supports the hybrid post quantum key exchange (`X25519MLKEM768`),
 and takes the first key exchange in the client's list which it supports. A
 client which lists the hybrid one first gets it (current browsers do), so its
 traffic recorded today can't be decrypted by a quantum computer later. Other
-clients connect as before. This crate enables rustls' `prefer-post-quantum`
-feature, with which the rustls clients in the same binary list it first too. A
+clients connect as before. The rustls clients in the same binary list it first
+too when they use the aws-lc-rs provider (the `ring` one doesn't have it). A
 reverse proxy in front of the app does its own key exchange with the client.
 
 A renewed pair is served without a restart: every
