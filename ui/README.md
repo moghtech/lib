@@ -229,8 +229,9 @@ passkeyEnrolled, externalSkip2fa, linkedLogins }` and keeps its own
   For signing keys, `postQuantumColumn` adds a column after `keyColumn`
   showing whether each key is enrolled with its post-quantum key (the
   row's `post_quantum`, the fingerprint the server keeps: mogh_auth
-  12), as a small badge which tells on hover what it means
-  (`PostQuantumStatus`, also for an app's own listing).
+  12), as a small badge with the fingerprint on hover
+  (`PostQuantumStatus`, also for an app's own listing: its `tooltip`
+  and `children` replace the texts for another kind of key).
 - `signing-key.ts` tells public keys apart (`publicKeyExcerpt`) and
   checks a pasted one before it is sent (`publicKeyError`, with the
   app's `publicKeyHints(keyFile)`, `publicKeyValue`, `isPrivateKey`).

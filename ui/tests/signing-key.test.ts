@@ -5,6 +5,7 @@ import {
   FINGERPRINT_HINT,
   FINGERPRINT_OF_NOTHING,
   FINGERPRINT_OF_NOTHING_HINT,
+  HYBRID_SEPARATOR,
   POST_QUANTUM_FINGERPRINT_LENGTH,
   PUBLIC_KEY_FINGERPRINT_DESCRIPTION,
   X25519_SPKI_PREFIX,
@@ -316,8 +317,28 @@ test("the hints say where a fingerprint comes from", () => {
   const hints = publicKeyHints("komodo.key");
   assert.equal(hints.fingerprint, FINGERPRINT_HINT);
   assert.match(FINGERPRINT_HINT, /derived from the private key/);
+});
+
+test("the hints offer the public key alone only where the server takes it", () => {
+  // A server which requires post-quantum signatures refuses a key
+  // without its post-quantum key, and the form doesn't know the setting.
   assert.match(
-    PUBLIC_KEY_FINGERPRINT_DESCRIPTION,
-    /client holding the private key/,
+    FINGERPRINT_HINT,
+    /, or the public key alone if the server does not require post-quantum signatures$/,
   );
+  assert.match(
+    FINGERPRINT_OF_NOTHING_HINT,
+    /, or paste the public key alone if the server does not require post-quantum signatures$/,
+  );
+});
+
+test("the description of a public key field shows the form with a fingerprint", () => {
+  assert.ok(
+    PUBLIC_KEY_FINGERPRINT_DESCRIPTION.includes(
+      `<public key>${HYBRID_SEPARATOR}<fingerprint>`,
+    ),
+  );
+  // Never what the server takes of the key's requests: that depends on a
+  // setting of the server which the form doesn't know.
+  assert.doesNotMatch(PUBLIC_KEY_FINGERPRINT_DESCRIPTION, /request/i);
 });

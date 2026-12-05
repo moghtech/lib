@@ -265,15 +265,25 @@ export function CredentialKeysTable<T extends CredentialKey>({
 
 /** Whether a signing key is enrolled with its post-quantum key
  * (`fingerprint`, its [CredentialKey.post_quantum]): a small badge,
- * what it means on hover. For the table's `postQuantumColumn`, and an
- * app's own listing of signing keys. The badge keeps its whole text
- * in a crowded table (it is as wide as its text, never cut short),
- * and the tooltip wraps the fingerprint, which has no space to break
- * at. */
+ * the fingerprint on hover. What that changes for the key's requests
+ * depends on a setting of the server, so the badge doesn't say it.
+ * For the table's `postQuantumColumn`, and an app's own listing of
+ * signing keys, or of another kind of key which can have one
+ * (`tooltip` and `children` put it in the app's words). The badge
+ * keeps its whole text in a crowded table (it is as wide as its text,
+ * never cut short), and the tooltip wraps the fingerprint, which has
+ * no space to break at. */
 export function PostQuantumStatus({
   fingerprint,
+  tooltip,
+  children,
 }: {
   fingerprint: string | null | undefined;
+  /** What the badge tells on hover. Default: whether the key is
+   * registered with its post-quantum key, with its fingerprint. */
+  tooltip?: ReactNode;
+  /** The badge's text. Default: `Enrolled` / `Not enrolled`. */
+  children?: ReactNode;
 }) {
   const enrolled = postQuantumEnrolled({ post_quantum: fingerprint });
   return (
@@ -283,9 +293,10 @@ export function PostQuantumStatus({
       openDelay={300}
       styles={{ tooltip: { overflowWrap: "anywhere" } }}
       label={
-        enrolled
-          ? `Registered with its post-quantum key (ML-DSA-65, fingerprint ${fingerprint}): requests must be signed with both keys.`
-          : "Requests signed with Ed25519 alone are taken until its first request signed with both keys."
+        tooltip ??
+        (enrolled
+          ? `Registered with its post-quantum key (ML-DSA-65, fingerprint ${fingerprint}).`
+          : "Registered without a post-quantum key.")
       }
     >
       <Badge
@@ -298,7 +309,7 @@ export function PostQuantumStatus({
         miw="max-content"
         data-testid="post-quantum-status"
       >
-        {enrolled ? "Enrolled" : "Not enrolled"}
+        {children ?? (enrolled ? "Enrolled" : "Not enrolled")}
       </Badge>
     </Tooltip>
   );

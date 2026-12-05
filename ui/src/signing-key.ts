@@ -6,8 +6,9 @@
 // A public key can come with the fingerprint of the key's post-quantum
 // key (its ML-DSA-65 key, derived from the private key):
 // `<public key>.<fingerprint>`, as the client holding the private key
-// prints it. Registered so, the key is enrolled from the start: the
-// server takes its requests signed with both keys only.
+// prints it. Registered so, the key is enrolled from the start. What
+// that changes for its requests depends on a setting of the server, so
+// no text here says it.
 
 /** The base64 SPKI DER header of every Ed25519 public key (the
  * algorithm identifier and the bit string header): the 32 key
@@ -54,9 +55,13 @@ export function splitHybridPublicKey(value: string): {
 export const FINGERPRINT_OF_NOTHING =
   "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
 
-/** What [publicKeyError] says of [FINGERPRINT_OF_NOTHING]. */
+/** What [publicKeyError] says of [FINGERPRINT_OF_NOTHING]. The public
+ * key alone is offered with the condition, as in [FINGERPRINT_HINT]:
+ * a server which requires post-quantum signatures refuses a key
+ * without its post-quantum key, and the form doesn't know the
+ * server's setting. */
 export const FINGERPRINT_OF_NOTHING_HINT =
-  "This fingerprint is the SHA-256 of nothing, which a command prints when the step making the post-quantum key failed before it (OpenSSL has ML-DSA-65 from version 3.5 on): no key has it. Make it again where that step works, or paste the public key alone";
+  "This fingerprint is the SHA-256 of nothing, which a command prints when the step making the post-quantum key failed before it (OpenSSL has ML-DSA-65 from version 3.5 on): no key has it. Make it again where that step works, or paste the public key alone if the server does not require post-quantum signatures";
 
 /** Whether `fingerprint` has the form of the fingerprint of a
  * post-quantum key: 32 bytes in canonical (padded, standard) base64,
@@ -143,14 +148,16 @@ export interface PublicKeyHints {
   fingerprint?: string;
 }
 
-/** Where the fingerprint of a key's post-quantum key comes from, for
- * a form's description of its public key field: the UI can't tell it
- * from the public key. */
-export const PUBLIC_KEY_FINGERPRINT_DESCRIPTION =
-  "Followed by . and the fingerprint of its post-quantum key (as the client holding the private key prints it), the key is enrolled at once: its requests have to be signed with both keys. Without, it is enrolled by its first request signed with both.";
+/** How a public key comes with the fingerprint of its post-quantum
+ * key, for a form's description of its public key field: a short
+ * sentence which reads well after others. */
+export const PUBLIC_KEY_FINGERPRINT_DESCRIPTION = `To add its post-quantum key: <public key>${HYBRID_SEPARATOR}<fingerprint>.`;
 
-/** The default of [PublicKeyHints.fingerprint]. */
-export const FINGERPRINT_HINT = `After the public key and a "." comes the fingerprint of its post-quantum key: ${POST_QUANTUM_FINGERPRINT_LENGTH} characters of base64. Paste it as the client holding the private key prints it (it is derived from the private key: the public key can't tell it), or the public key alone`;
+/** The default of [PublicKeyHints.fingerprint]. The public key alone
+ * is offered with the condition: a server which requires post-quantum
+ * signatures refuses a key without its post-quantum key, and the form
+ * doesn't know the server's setting. */
+export const FINGERPRINT_HINT = `After the public key and a "." comes the fingerprint of its post-quantum key: ${POST_QUANTUM_FINGERPRINT_LENGTH} characters of base64. Paste it as the client holding the private key prints it (it is derived from the private key: the public key can't tell it), or the public key alone if the server does not require post-quantum signatures`;
 
 /** The hints of a user's own signing key, whose pair the user
  * generates with openssl into `keyFile` (eg. `komodo.key`). */

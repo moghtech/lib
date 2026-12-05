@@ -1,6 +1,9 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { CredentialKeysTable } from "../src/components/credential-keys-table";
+import {
+  CredentialKeysTable,
+  PostQuantumStatus,
+} from "../src/components/credential-keys-table";
 import { type CredentialKey, credentialNameError } from "../src/credential-key";
 import { renderWithProviders } from "./render";
 
@@ -235,23 +238,40 @@ describe("CredentialKeysTable", () => {
     // as its text rather than its cell (cut to "Enrol…").
     expect(screen.getByText("Post-Quantum").style.whiteSpace).toBe("nowrap");
     expect(status("ci").style.minWidth).toBe("max-content");
-    // What it means, on hover, the fingerprint wrapped in the box.
+    // What the server has of the key, on hover, the fingerprint wrapped
+    // in the box. Never what it takes of the key's requests: that
+    // depends on a setting of the server which the table doesn't know.
     fireEvent.mouseEnter(status("ci"));
-    const enrolled = await screen.findByText(
-      /requests must be signed with both keys/,
-    );
+    const enrolled = await screen.findByRole("tooltip");
     expect(enrolled.textContent).toContain(fingerprint);
-    expect(screen.getByRole("tooltip").style.overflowWrap).toBe("anywhere");
+    expect(enrolled.textContent).not.toMatch(/request/i);
+    expect(enrolled.style.overflowWrap).toBe("anywhere");
+    fireEvent.mouseLeave(status("ci"));
+    await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
     fireEvent.mouseEnter(status("laptop"));
-    expect(
-      await screen.findByText(
-        /signed with Ed25519 alone are taken until its first request signed with both keys/,
-      ),
-    ).toBeTruthy();
+    const without = await screen.findByRole("tooltip");
+    expect(without.textContent).toBeTruthy();
+    expect(without.textContent).not.toMatch(/request/i);
     unmount();
     // Api keys have none.
     renderWithProviders(<Table />);
     expect(screen.queryByText("Post-Quantum")).toBeNull();
     expect(screen.queryByTestId("post-quantum-status")).toBeNull();
+  });
+
+  it("shows the post-quantum key of another kind of key in the app's words", async () => {
+    // Eg. a key which pairs two servers: nothing to enroll, and rules of
+    // its own.
+    renderWithProviders(
+      <PostQuantumStatus fingerprint={undefined} tooltip="Pairs without one.">
+        No
+      </PostQuantumStatus>,
+    );
+    const status = screen.getByTestId("post-quantum-status");
+    expect(status.textContent).toBe("No");
+    fireEvent.mouseEnter(status);
+    expect((await screen.findByRole("tooltip")).textContent).toBe(
+      "Pairs without one.",
+    );
   });
 });

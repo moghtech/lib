@@ -416,7 +416,7 @@ export function SupporterKeyConfig(sectionProps: SectionProps) {
           <Textarea
             label="Supporter key"
             description="Paste the key you received. It is stored by the app and used from now on. The key itself is never shown again."
-            placeholder="xxxx.xxxx.xxxx"
+            placeholder="xxxx.xxxx.xxxx.xxxx"
             value={key}
             onChange={(e) => setKey(e.currentTarget.value)}
             autosize

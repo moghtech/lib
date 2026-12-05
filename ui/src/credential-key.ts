@@ -58,10 +58,8 @@ export interface CredentialKey {
    * kept). */
   updated_at?: Timestamp | null;
   /** Signing keys: the fingerprint of the post-quantum (ML-DSA-65)
-   * key the key is enrolled with, whose signature its requests need
-   * too. `null` or missing: not enrolled, until its first request
-   * signed with both keys. The table shows it with its
-   * `postQuantumColumn`. */
+   * key the key is enrolled with. `null` or missing: not enrolled.
+   * The table shows it with its `postQuantumColumn`. */
   post_quantum?: string | null;
 }
 
