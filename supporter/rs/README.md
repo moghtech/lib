@@ -144,6 +144,8 @@ root is given one way: there is no mode which takes both kinds of key
 under one root. The payload's `k` picks the root, so this is decided
 root by root: a release takes nothing a quantum computer could sign
 once every root key it lists is given with its ML-DSA-65 key.
+`check_root_keys` refuses a list in which only some are (see Root
+keys below).
 
 Both signatures have to verify, so a key is as hard to forge as the
 stronger of the two: the Ed25519 signature keeps what it gives today
@@ -302,12 +304,14 @@ The `server` feature. `SupporterImpl`, implemented on the app's
   supporter keys, hardcoded in the app. See Root keys below.
 
 `server::init` loads the key in use once at startup: the stored key,
-else the config's. It logs "Supporter key configured for Acme Corp
-(organization), covers releases up to 2027-09-30", or at warn level
-why the badge will not show, or that there is none. A key which does
-not parse is logged with the reason, never the key, and ignored. Then
-it loads the branding, checked again: one which is no longer valid is
-ignored with a warning. Log target `mogh_supporter`.
+else the config's. Its lines name where the key comes from, so an
+operator knows where to look: it logs "Supporter key stored for Acme
+Corp (organization), covers releases up to 2027-09-30" ("configured"
+for the config's key), or at warn level why the badge will not show,
+or "No supporter key in use". A key which does not parse is logged
+with the reason, never the key, and ignored. Then it loads the
+branding, checked again: one which is no longer valid is ignored with
+a warning. Log target `mogh_supporter`.
 
 ## Root keys
 
@@ -324,6 +328,14 @@ this way the root takes only keys with a post-quantum signature (see
 Post-quantum signatures above). The id is the same either way, and
 `root_key_post_quantum` is the ML-DSA-65 key of an entry, if it has
 one. A root key is listed once, one way or the other.
+
+Either every root key of the list is given with its ML-DSA-65 key, or
+none is. A key names its root, so under one root key given as its
+Ed25519 key alone, a quantum computer signs supporter keys the app
+takes, whatever the other entries require. So a release moves all its
+roots to ML-DSA-65 at once, and `check_root_keys` refuses a list in
+which only some have it ("Only some root keys of the list have a
+post-quantum key", with the ids of the others).
 
 The list is read as a whole: while an entry is no root key (a key
 copied short, a space before the `.`, a placeholder), no supporter
@@ -357,11 +369,12 @@ hardcodes the ones which sign its supporter keys, in two places.
   if it verifies under them again.
 
 Keep the two in step. `check_root_keys` checks a list in a unit test
-of the app: every entry is a key, listed once, and none is the test
-root of the fixture or has its ML-DSA-65 key, which are public. It
-returns their ids. Komodo and Cicada also compare their two lists in
-a test of Core. Rotation adds an entry and removes the old one a few
-releases later; several may be trusted at once.
+of the app: every entry is a key, listed once, all with an ML-DSA-65
+key or none, and none is the test root of the fixture or has its
+ML-DSA-65 key, which are public. It returns their ids. Komodo and
+Cicada also compare their two lists in a test of Core. Rotation adds
+an entry, given the same way as the others, and removes the old one a
+few releases later; several may be trusted at once.
 
 A public key copied wrong is another key, or none: no supporter key
 verifies under it. So `server::init` logs the ids it derived from the

@@ -11,7 +11,8 @@ use zeroize::Zeroizing;
 
 use crate::{
   FORMAT_VERSION, HYBRID_FORMAT_VERSION, MAX_PAYLOAD_BYTES, Payload,
-  PayloadError, RootKeyError, root::find_root_key,
+  PayloadError, RootKeyError, api::SupporterKeySource,
+  root::find_root_key,
 };
 
 /// The length of the nonce the browser draws, in bytes.
@@ -492,6 +493,30 @@ impl SupporterKey {
     key: &str,
     roots: &[&str],
   ) -> Option<SupporterKey> {
+    SupporterKey::load_from(
+      app,
+      key,
+      roots,
+      SupporterKeySource::Config,
+    )
+  }
+
+  /// [Self::load] for a key from `source`, which the lines name: the
+  /// "stored" key, which the app keeps and an admin sets or removes
+  /// over the api, or the "configured" one, of the app's config. An
+  /// operator who reads why a key is not used then looks for it where
+  /// it is. Nothing loads from [SupporterKeySource::None].
+  pub(crate) fn load_from(
+    app: &str,
+    key: &str,
+    roots: &[&str],
+    source: SupporterKeySource,
+  ) -> Option<SupporterKey> {
+    let source = match source {
+      SupporterKeySource::None => return None,
+      SupporterKeySource::Config => "configured",
+      SupporterKeySource::Stored => "stored",
+    };
     if key.trim().is_empty() {
       return None;
     }
@@ -499,14 +524,14 @@ impl SupporterKey {
       Ok(key) => key,
       Err(e) => {
         warn!(
-          "Ignoring the configured supporter key, which could not be parsed | {e}"
+          "Ignoring the {source} supporter key, which could not be parsed | {e}"
         );
         return None;
       }
     };
     match key.verify(roots) {
       Ok(payload) => info!(
-        "Supporter key configured for {} ({}), covers releases up to {}{}",
+        "Supporter key {source} for {} ({}), covers releases up to {}{}",
         payload.name,
         payload.tier,
         payload.covers,
@@ -517,7 +542,7 @@ impl SupporterKey {
         }
       ),
       Err(e) => warn!(
-        "Supporter key configured, but it is not served and the badge will not show | {e}"
+        "Supporter key {source}, but it is not served and the badge will not show | {e}"
       ),
     }
     Some(key)

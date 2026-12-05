@@ -93,10 +93,14 @@ pub trait SupporterImpl: AuthImpl {
   /// or followed by `.` and the root's ML-DSA-65 public key as
   /// base64 SPKI DER. Given with its ML-DSA-65 key, a root takes
   /// only keys which carry its post-quantum signature too
-  /// ([SupporterKey::verify]). The id of an entry is derived from
-  /// its Ed25519 key, and logged at startup ([init]) with the
-  /// algorithms the root is given with. The list is read as a
-  /// whole: while an entry is no root key, no key verifies.
+  /// ([SupporterKey::verify]). Give every root with its ML-DSA-65
+  /// key, or none: a root given without takes keys a quantum
+  /// computer signs, whatever the others require, and
+  /// [crate::check_root_keys] refuses a list which gives only
+  /// some. The id of an entry is derived from its Ed25519 key, and
+  /// logged at startup ([init]) with the algorithms the root is
+  /// given with. The list is read as a whole: while an entry is no
+  /// root key, no key verifies.
   fn supporter_root_keys(&self) -> &'static [&'static str];
 
   /// The key kept by [Self::store_supporter_key], if any. Read once
@@ -207,7 +211,9 @@ pub async fn init<I: SupporterImpl>() -> anyhow::Result<()> {
       )
     });
   if current.is_none() {
-    info!("No supporter key configured");
+    // Not "configured": the key may be a stored one, and one which
+    // does not parse is logged above as ignored, so there was a key.
+    info!("No supporter key in use");
   }
   CURRENT.store(current.map(Arc::new));
 
@@ -251,10 +257,11 @@ fn load<I: SupporterImpl + ?Sized>(
   key: &str,
   source: SupporterKeySource,
 ) -> Option<Current> {
-  SupporterKey::load(
+  SupporterKey::load_from(
     imp.supporter_app(),
     key,
     imp.supporter_root_keys(),
+    source,
   )
   .map(|key| Current::new(imp, key, source))
 }

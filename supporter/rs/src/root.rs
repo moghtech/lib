@@ -17,6 +17,10 @@
 //! only when it verifies under them, and, the same ones, in its UI,
 //! which verifies it again. Rotation adds an entry, and an old entry
 //! is removed a few releases later: several may be trusted at once.
+//! Either every one is given with its ML-DSA-65 key, or none is:
+//! under one given without, a quantum computer signs supporter keys
+//! the app takes, whatever the others require ([`check_root_keys`]
+//! refuses such a list).
 //!
 //! The list is read as a whole: an entry which is no root key (a key
 //! copied short, a placeholder) makes every supporter key fail, with
@@ -46,7 +50,9 @@ use crate::{PostQuantumError, fixture, payload::hex};
 pub const ROOT_KEY_SEPARATOR: char = '.';
 
 /// Why a root public key is not one. Never echoes the key.
+/// Non-exhaustive: a new reason is no breaking change.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum RootKeyError {
   #[error("The root key is not base64")]
   Base64,
@@ -67,8 +73,10 @@ pub enum RootKeyError {
 }
 
 /// Why a list of root keys is not what a release hardcodes. See
-/// [check_root_keys].
+/// [check_root_keys]. Non-exhaustive: a new reason is no breaking
+/// change.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum RootKeysError {
   #[error(
     "The root key at position {position} is not valid | {error}"
@@ -88,6 +96,17 @@ pub enum RootKeysError {
     "The post-quantum key of the root key {0} is the one of the test root of the fixture, which is public: a release never trusts it"
   )]
   FixturePostQuantum(String),
+  /// The list gives some root keys with their ML-DSA-65 key, and
+  /// these without one: their ids, in the order of the list. A key
+  /// names its root, and a root given as its Ed25519 key alone takes
+  /// keys signed with Ed25519 alone, which a quantum computer signs
+  /// for any name. So one such root takes away what the ML-DSA-65
+  /// keys of all the others protect.
+  #[error(
+    "Only some root keys of the list have a post-quantum key: under the others ({}) a quantum computer signs supporter keys for the whole app",
+    .0.join(", ")
+  )]
+  PostQuantumMissing(Vec<String>),
 }
 
 /// The SPKI DER of an Ed25519 public key is this, then the 32 raw
@@ -357,7 +376,9 @@ pub(crate) fn find_root_key(
 /// "{id} (Ed25519)" or, for a root given with its ML-DSA-65 key by
 /// any of its entries, "{id} (Ed25519 and ML-DSA-65)". Fails as
 /// every lookup does while an entry is no root key
-/// ([find_root_key]).
+/// ([find_root_key]). Only the server logs it, so it is built with
+/// that feature (and for the tests) alone.
+#[cfg(any(feature = "server", test))]
 pub(crate) fn root_keys_in_use(
   roots: &[&str],
 ) -> Result<Vec<String>, (usize, RootKeyError)> {
@@ -389,9 +410,12 @@ pub(crate) fn root_keys_in_use(
 /// ML-DSA-65 public key behind it, listed once (a root key is given
 /// one way, with its ML-DSA-65 key or without), and none is the test
 /// root of [crate::fixture], or has its ML-DSA-65 key: anyone can
-/// sign with both. Returns their ids, in order, to compare with what
-/// the platform published. An empty list is fine: no key verifies
-/// then.
+/// sign with both. Then either every entry has an ML-DSA-65 key, or
+/// none has: under a root key given without one, a quantum computer
+/// signs supporter keys the app takes, whatever the other entries
+/// require ([RootKeysError::PostQuantumMissing]). Returns their ids,
+/// in order, to compare with what the platform published. An empty
+/// list is fine: no key verifies then.
 pub fn check_root_keys(
   roots: &[&str],
 ) -> Result<Vec<String>, RootKeysError> {
@@ -403,6 +427,7 @@ pub fn check_root_keys(
     .split_once(ROOT_KEY_SEPARATOR)
     .map(|(_, post_quantum)| post_quantum);
   let mut ids = Vec::with_capacity(roots.len());
+  let mut without_post_quantum = Vec::new();
   for root in roots {
     let id = root.id();
     if ids.contains(&id) {
@@ -418,7 +443,19 @@ pub fn check_root_keys(
     {
       return Err(RootKeysError::FixturePostQuantum(id));
     }
+    if root.post_quantum.is_none() {
+      without_post_quantum.push(id.clone());
+    }
     ids.push(id);
+  }
+  // Checked after the entries one by one: a root key listed both
+  // ways is a mixed list too, and "listed twice" says what is wrong.
+  if !without_post_quantum.is_empty()
+    && without_post_quantum.len() < ids.len()
+  {
+    return Err(RootKeysError::PostQuantumMissing(
+      without_post_quantum,
+    ));
   }
   Ok(ids)
 }

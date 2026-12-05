@@ -1,10 +1,16 @@
+use std::{
+  sync::{Arc, Mutex, OnceLock},
+  thread::ThreadId,
+};
+
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
+use tracing::Level;
 
 use crate::{
   CborError, CborValue, NonceError, ParseError, Payload,
   PayloadError, RootKeyError, SupporterKey, Tier, VerifyError,
-  decode_cbor, decode_nonce, fixture, nonce_message, root_key_bytes,
-  root_key_id,
+  api::SupporterKeySource, decode_cbor, decode_nonce, fixture,
+  nonce_message, root_key_bytes, root_key_id,
 };
 
 fn key() -> SupporterKey {
@@ -384,6 +390,10 @@ fn payload_fields_are_checked() {
   assert_eq!(err("c", b"\x6a2027/09/30"), PayloadError::Date("c"));
   assert_eq!(err("c", b"\x692027-9-30"), PayloadError::Date("c"));
   assert_eq!(err("s", b"\x6a2025-01-1x"), PayloadError::Date("s"));
+  // All digits in their places, but one too few or too many: the
+  // dates compare as strings, so the length counts.
+  assert_eq!(err("c", b"\x692027-09-3"), PayloadError::Date("c"));
+  assert_eq!(err("c", b"\x6b2027-09-300"), PayloadError::Date("c"));
   assert_eq!(err("n", &[0xf6]), PayloadError::Type("n", "text"));
   // A missing field: 7 pairs.
   let mut short = payload_with("", &[]);
@@ -695,6 +705,197 @@ fn load_ignores_what_does_not_parse() {
     SupporterKey::load(fixture::APP, fixture::KEY, &[fixture::ROOT])
       .unwrap();
   assert_eq!(key.respond(&nonce()).unwrap(), fixture::response());
+}
+
+/// The startup lines used to call every key "configured", the stored
+/// one too: Komodo and Cicada have no config key (the key is set in
+/// the UI alone), so the operator was sent to look for one which is
+/// not there.
+#[test]
+fn load_names_where_the_key_comes_from() {
+  let [p, _, i1] = parts();
+  // The secret part is there, the root signature is not.
+  let unparsed = format!("{p}..{i1}");
+  let stored = |key: &str, roots: &[&str]| {
+    logged_by(|| {
+      SupporterKey::load_from(
+        fixture::APP,
+        key,
+        roots,
+        SupporterKeySource::Stored,
+      )
+    })
+  };
+
+  let (key, logged) = stored(&unparsed, &[fixture::ROOT]);
+  assert!(key.is_none());
+  let [(level, message)] = &logged[..] else {
+    panic!("{logged:?}");
+  };
+  assert_eq!(*level, Level::WARN);
+  assert!(
+    message.starts_with(
+      "Ignoring the stored supporter key, which could not be parsed | "
+    ),
+    "{message}"
+  );
+  assert!(!message.contains("configured"), "{message}");
+  assert!(!message.contains(i1), "{message}");
+
+  let (key, logged) = stored(fixture::KEY, &[fixture::ROOT]);
+  assert!(key.is_some());
+  assert_eq!(
+    logged,
+    [(
+      Level::INFO,
+      "Supporter key stored for Acme Corp (organization), covers releases up to 2027-09-30".to_string()
+    )]
+  );
+  let (key, logged) =
+    stored(fixture::HYBRID_KEY, &[fixture::HYBRID_ROOT]);
+  assert!(key.is_some());
+  assert_eq!(
+    logged,
+    [(
+      Level::INFO,
+      "Supporter key stored for Acme Corp (organization), covers releases up to 2027-09-30, post-quantum signature verified".to_string()
+    )]
+  );
+  // Kept, as it does not verify (no root here), and not served.
+  let (key, logged) = stored(fixture::KEY, &[]);
+  assert!(key.is_some());
+  let [(level, message)] = &logged[..] else {
+    panic!("{logged:?}");
+  };
+  assert_eq!(*level, Level::WARN);
+  assert!(
+    message.starts_with(
+      "Supporter key stored, but it is not served and the badge will not show | "
+    ),
+    "{message}"
+  );
+
+  // The config's key is the configured one, through the public load.
+  let (key, logged) = logged_by(|| {
+    SupporterKey::load(fixture::APP, &unparsed, &[fixture::ROOT])
+  });
+  assert!(key.is_none());
+  let [(level, message)] = &logged[..] else {
+    panic!("{logged:?}");
+  };
+  assert_eq!(*level, Level::WARN);
+  assert!(
+    message.starts_with(
+      "Ignoring the configured supporter key, which could not be parsed | "
+    ),
+    "{message}"
+  );
+  assert!(!message.contains(i1), "{message}");
+  let (key, logged) = logged_by(|| {
+    SupporterKey::load(fixture::APP, fixture::KEY, &[fixture::ROOT])
+  });
+  assert!(key.is_some());
+  assert_eq!(
+    logged,
+    [(
+      Level::INFO,
+      "Supporter key configured for Acme Corp (organization), covers releases up to 2027-09-30".to_string()
+    )]
+  );
+
+  // Nothing loads from no source, and nothing is logged.
+  let (key, logged) = logged_by(|| {
+    SupporterKey::load_from(
+      fixture::APP,
+      fixture::KEY,
+      &[fixture::ROOT],
+      SupporterKeySource::None,
+    )
+  });
+  assert!(key.is_none());
+  assert_eq!(logged, []);
+}
+
+/// Runs `f`, returning the events this thread logged meanwhile, by
+/// level and message.
+///
+/// The subscriber is the global default, set by the first call. A
+/// scoped one would miss events: a callsite which another test
+/// registers first, while the scoped one is set, asks only the other
+/// test's subscriber (none) whether it is on, and stays off.
+fn logged_by<T>(f: impl FnOnce() -> T) -> (T, Vec<(Level, String)>) {
+  static LOGGED: OnceLock<Logged> = OnceLock::new();
+  let logged = LOGGED.get_or_init(|| {
+    let logged = Logged::default();
+    tracing::subscriber::set_global_default(logged.clone())
+      .expect("no other global subscriber in the tests");
+    // Callsites registered while it was being set asked no one.
+    tracing::callsite::rebuild_interest_cache();
+    logged
+  });
+  let thread = std::thread::current().id();
+  // The tests share the subscriber, and run on a thread each, or one
+  // after another on the same thread: only what follows is this run's.
+  let start = logged.0.lock().unwrap().len();
+  let out = f();
+  let events = logged.0.lock().unwrap()[start..]
+    .iter()
+    .filter(|(by, ..)| *by == thread)
+    .map(|(_, level, message)| (*level, message.clone()))
+    .collect();
+  (out, events)
+}
+
+/// Every event logged in the tests: the thread which logged it, its
+/// level and its message.
+#[derive(Clone, Default)]
+struct Logged(Arc<Mutex<Vec<(ThreadId, Level, String)>>>);
+
+impl tracing::Subscriber for Logged {
+  fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+    true
+  }
+  fn new_span(
+    &self,
+    _: &tracing::span::Attributes<'_>,
+  ) -> tracing::span::Id {
+    tracing::span::Id::from_u64(1)
+  }
+  fn record(
+    &self,
+    _: &tracing::span::Id,
+    _: &tracing::span::Record<'_>,
+  ) {
+  }
+  fn record_follows_from(
+    &self,
+    _: &tracing::span::Id,
+    _: &tracing::span::Id,
+  ) {
+  }
+  fn event(&self, event: &tracing::Event<'_>) {
+    struct Message(String);
+    impl tracing::field::Visit for Message {
+      fn record_debug(
+        &mut self,
+        field: &tracing::field::Field,
+        value: &dyn std::fmt::Debug,
+      ) {
+        if field.name() == "message" {
+          self.0 = format!("{value:?}");
+        }
+      }
+    }
+    let mut message = Message(String::new());
+    event.record(&mut message);
+    self.0.lock().unwrap().push((
+      std::thread::current().id(),
+      *event.metadata().level(),
+      message.0,
+    ));
+  }
+  fn enter(&self, _: &tracing::span::Id) {}
+  fn exit(&self, _: &tracing::span::Id) {}
 }
 
 #[test]
@@ -1259,7 +1460,8 @@ mod shared_vectors {
 
   use crate::{
     CborValue, SignedSupporterKey, SupporterBranding, SupporterKey,
-    decode_cbor, fixture, root_key_id, root_key_post_quantum,
+    check_root_keys, decode_cbor, fixture, root_key_id,
+    root_key_post_quantum,
   };
 
   const VECTORS: &str = include_str!("../../test_vectors.json");
@@ -1393,6 +1595,30 @@ mod shared_vectors {
           );
         }
         (Ok(id), Some(_)) => panic!("{entry} has the id {id}"),
+        (Err(e), None) => panic!("{entry} failed: {e}"),
+      }
+    }
+  }
+
+  /// The check of the list an app hardcodes: the typescript
+  /// package's `checkRootKeys` passes and refuses the same lists.
+  #[test]
+  fn root_key_lists() {
+    for entry in entries("root_key_lists") {
+      let keys = entry["keys"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no keys in {entry}"))
+        .iter()
+        .map(|key| key.as_str().unwrap())
+        .collect::<Vec<_>>();
+      match (check_root_keys(&keys), expected_error(&entry, "ids")) {
+        (Ok(ids), None) => {
+          assert_eq!(json!(ids), entry["ids"], "{entry}")
+        }
+        (Err(e), Some(error)) => {
+          assert_eq!(e.to_string(), error, "{entry}")
+        }
+        (Ok(ids), Some(_)) => panic!("{entry} passed: {ids:?}"),
         (Err(e), None) => panic!("{entry} failed: {e}"),
       }
     }
@@ -2487,6 +2713,76 @@ mod post_quantum {
     assert_eq!(
       RootKeyError::PostQuantumBase64.to_string(),
       "The post-quantum key of the root key is not base64"
+    );
+  }
+
+  /// A key names its root, and a root given as its Ed25519 key alone
+  /// takes keys signed with Ed25519 alone, which a quantum computer
+  /// signs for any name, whatever the other entries require. So the
+  /// list of an app gives every root key with its ML-DSA-65 key, or
+  /// none.
+  #[test]
+  fn an_apps_root_keys_have_an_ml_dsa_65_key_all_or_none() {
+    let one = hybrid_root_key_of_seed(&[9; 32]).unwrap();
+    let two = hybrid_root_key_of_seed(&[10; 32]).unwrap();
+    let (one_ed25519, _) = one.split_once('.').unwrap();
+    let (two_ed25519, _) = two.split_once('.').unwrap();
+    let rfc =
+      "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=";
+    let [one_id, two_id, rfc_id] = [one.as_str(), &two, rfc]
+      .map(|entry| root_key_id(entry).unwrap());
+    // Every one with it, or none.
+    assert_eq!(
+      check_root_keys(&[&one, &two]),
+      Ok(vec![one_id.clone(), two_id.clone()])
+    );
+    assert_eq!(
+      check_root_keys(&[one_ed25519, two_ed25519, rfc]),
+      Ok(vec![one_id.clone(), two_id.clone(), rfc_id.clone()])
+    );
+    // Only some: the others are named, in the order of the list,
+    // wherever the ones with it stand.
+    for (roots, without) in [
+      (vec![one.as_str(), rfc], vec![rfc_id.clone()]),
+      (vec![rfc, &one], vec![rfc_id.clone()]),
+      (vec![rfc, &one, &two], vec![rfc_id.clone()]),
+      (
+        vec![two_ed25519, &one, rfc],
+        vec![two_id.clone(), rfc_id.clone()],
+      ),
+    ] {
+      assert_eq!(
+        check_root_keys(&roots),
+        Err(RootKeysError::PostQuantumMissing(without)),
+        "{roots:?}"
+      );
+    }
+    assert_eq!(
+      check_root_keys(&[&one, two_ed25519])
+        .unwrap_err()
+        .to_string(),
+      format!(
+        "Only some root keys of the list have a post-quantum key: under the others ({two_id}) a quantum computer signs supporter keys for the whole app"
+      )
+    );
+    // What is wrong with an entry itself is said first: a root key
+    // given both ways is listed twice,
+    assert_eq!(
+      check_root_keys(&[&one, rfc, one_ed25519]),
+      Err(RootKeysError::Duplicate(one_id))
+    );
+    // an entry is no key, wherever it stands,
+    assert_eq!(
+      check_root_keys(&[rfc, &one, "MCowBQYDK2VwAyEA"]),
+      Err(RootKeysError::Key {
+        position: 3,
+        error: RootKeyError::Spki,
+      })
+    );
+    // or the test root of the fixture.
+    assert_eq!(
+      check_root_keys(&[&one, fixture::ROOT]),
+      Err(RootKeysError::Fixture(fixture::ROOT_KEY_ID.into()))
     );
   }
 
