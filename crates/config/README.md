@@ -348,9 +348,7 @@ coercion (`mogh_env_parser::from_str`), so it fills a struct exactly as a
     `#[non_exhaustive]`: match a `Loaded` variant with `..`, `Loaded` and
     `ExitOnChange` with a `_` arm; `Loaded`, `Change` and `EnvVar` are built by
     the loader only. The device signs its requests with its Ed25519 key and
-    the post-quantum (ML-DSA-65) key derived from it, which a Cicada from
-    before post-quantum signatures refuses: upgrade Cicada before the
-    application.
+    the post-quantum (ML-DSA-65) key derived from it.
   - 5.0.3 to 5.0.7 took cicada_loader 0.28 to 0.30 as patch releases, before
     this rule held. 0.30 added the field `keys` to `Loaded::Environments`: a
     match on it without `..` stops compiling.

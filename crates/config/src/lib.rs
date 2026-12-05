@@ -62,8 +62,7 @@
 //! `keys=` with `+` between the names, the loader's types which
 //! grow are `#[non_exhaustive]` (match a `Loaded` variant with `..`,
 //! `Loaded` and `ExitOnChange` with a `_` arm), and the device signs
-//! its requests with a post-quantum key too (upgrade Cicada before
-//! the application).
+//! its requests with a post-quantum key too.
 
 use std::{
   ffi::OsString,
