@@ -28,8 +28,11 @@ import { trimWhitespace } from "./whitespace.ts";
  * its server (the Rust crate's `supporter_root_keys`), which serves
  * a key only when it verifies under them: the browser verifies it
  * again. Rotation adds an entry, and an old entry is removed a few
- * releases later: several may be trusted at once. `checkRootKeys`
- * checks a list, for a test of the app.
+ * releases later: several may be trusted at once. Either every one is
+ * given with its ML-DSA-65 key, or none is: under one given without, a
+ * quantum computer signs supporter keys the app takes, whatever the
+ * others require. `checkRootKeys` checks a list, for a test of the
+ * app, and refuses one which gives only some.
  *
  * The list is read as a whole: an entry which is no root key (a key
  * copied short, a placeholder) makes every supporter key fail, with
@@ -381,10 +384,14 @@ export async function findRootKey(
  * entry is an Ed25519 public key, alone or with an ML-DSA-65 public
  * key behind it, listed once (a root key is given one way, with its
  * ML-DSA-65 key or without), and none is the test root of the
- * fixture, or has its ML-DSA-65 key: anyone can sign with both.
- * Throws with the reason. Resolves to their ids, in order, to compare
- * with what the platform published. An empty list is fine: no key
- * verifies then. `subtle` as for `rootKeyId`.
+ * fixture, or has its ML-DSA-65 key: anyone can sign with both. Then
+ * either every entry has an ML-DSA-65 key, or none has: a key names
+ * its root, and under a root key given without one, a quantum computer
+ * signs supporter keys the app takes, whatever the other entries
+ * require. Throws with the reason, the message of the Rust crate's
+ * `check_root_keys`. Resolves to their ids, in order, to compare with
+ * what the platform published. An empty list is fine: no key verifies
+ * then. `subtle` as for `rootKeyId`.
  */
 export async function checkRootKeys(
   rootKeys: RootKeys,
@@ -392,6 +399,7 @@ export async function checkRootKeys(
 ): Promise<string[]> {
   const chosen = supporterCrypto(await chooseWebCrypto(subtle));
   const ids: string[] = [];
+  const withoutPostQuantum: string[] = [];
   const roots: RootKey[] = [];
   for (const [i, rootKey] of rootKeys.entries()) {
     try {
@@ -421,7 +429,15 @@ export async function checkRootKeys(
         `The post-quantum key of the root key ${id} is the one of the test root of the fixture, which is public: a release never trusts it`,
       );
     }
+    if (root.postQuantum === undefined) withoutPostQuantum.push(id);
     ids.push(id);
+  }
+  // Checked after the entries one by one: a root key listed both ways
+  // is a mixed list too, and "listed twice" says what is wrong.
+  if (withoutPostQuantum.length > 0 && withoutPostQuantum.length < ids.length) {
+    throw new Error(
+      `Only some root keys of the list have a post-quantum key: under the others (${withoutPostQuantum.join(", ")}) a quantum computer signs supporter keys for the whole app`,
+    );
   }
   return ids;
 }

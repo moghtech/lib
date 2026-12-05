@@ -138,6 +138,10 @@ test("the payload fields are checked", () => {
   assert.match(reason(withField("c", "2027/09/30")), /`c` of the payload is not a `YYYY-MM-DD` date/);
   assert.match(reason(withField("c", "2027-9-30")), /`c` of the payload is not a `YYYY-MM-DD` date/);
   assert.match(reason(withField("s", "2025-01-1x")), /`s` of the payload is not a `YYYY-MM-DD` date/);
+  // All digits in their places, but one too few or too many: the
+  // dates compare as strings, so the length counts.
+  assert.match(reason(withField("c", "2027-09-3")), /`c` of the payload is not a `YYYY-MM-DD` date/);
+  assert.match(reason(withField("c", "2027-09-300")), /`c` of the payload is not a `YYYY-MM-DD` date/);
   const missing = withField("", 0);
   missing.delete("c");
   assert.match(reason(missing), /payload has no `c`/);

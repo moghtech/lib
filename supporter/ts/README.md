@@ -124,7 +124,8 @@ server. Both signatures of each pair have to verify, so the Ed25519
 ones keep what they give today whatever becomes of ML-DSA-65. The
 payload's `k` picks the root, so the table holds root by root: a
 release takes nothing a quantum computer could sign once every root
-key it lists is given with its ML-DSA-65 key.
+key it lists is given with its ML-DSA-65 key. `checkRootKeys` refuses
+a list in which only some are.
 
 ## Branding
 
@@ -185,10 +186,14 @@ Rust crate's, which checks again.
   the same either way. They are app-specific and this package ships
   none: the app hardcodes its own, eg. as a frozen
   `SUPPORTER_ROOT_KEYS`. The keys are given by Mogh. Rotation adds an
-  entry and removes the old one a few releases later; several may be
-  trusted at once. The app's server hardcodes the same keys (the Rust
-  crate's `supporter_root_keys`) and serves a key only when it
-  verifies under them: keep the two in step.
+  entry, given the same way as the others, and removes the old one a
+  few releases later; several may be trusted at once. Either every
+  root key is given with its ML-DSA-65 key, or none is: a key names
+  its root, so under one root key given as its Ed25519 key alone, a
+  quantum computer signs supporter keys the app takes, whatever the
+  other entries require. The app's server hardcodes the same keys
+  (the Rust crate's `supporter_root_keys`) and serves a key only when
+  it verifies under them: keep the two in step.
   The list is read as a whole: while an entry is no root key (a key
   copied short, a space before the `.`, a placeholder), no supporter
   key verifies, with the position of the entry and the reason. Passed
@@ -202,9 +207,9 @@ Rust crate's, which checks again.
   `checkRootKeys` checks a list in a test of the app: every entry is
   a key (a canonical point of the curve, not of small order, as the
   Rust crate's `check_root_keys` checks, alone or with an ML-DSA-65
-  key), listed once, one way or the other, and none is the fixture's
-  test root or has its ML-DSA-65 key, which are public. It resolves
-  to their ids.
+  key), listed once, one way or the other, all with an ML-DSA-65 key
+  or none, and none is the fixture's test root or has its ML-DSA-65
+  key, which are public. It resolves to their ids.
 - `REVOKED`, the default `revoked`: key ids as lowercase hyphenated
   UUIDs.
 - `releaseDate`: the `YYYY-MM-DD` the release was published. Never

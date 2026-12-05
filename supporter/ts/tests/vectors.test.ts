@@ -14,6 +14,7 @@ import {
   base64Decode,
   base64urlDecode,
   brandingProblem,
+  checkRootKeys,
   decodeCbor,
   hex,
   isWeakPostQuantumKey,
@@ -111,6 +112,26 @@ test("root keys", async () => {
         );
         assert.throws(
           () => rootKeyIsPostQuantum(entry.key as string),
+          (e: unknown) => e instanceof Error && e.message === error,
+          JSON.stringify(entry),
+        );
+      }
+    }
+  }
+});
+
+// The check of the list an app hardcodes: the Rust crate's
+// `check_root_keys` passes and refuses the same lists.
+test("root key lists", async () => {
+  for (const subtle of [undefined, null]) {
+    for (const entry of entries("root_key_lists")) {
+      const keys = entry.keys as string[];
+      const error = expectedError(entry, "ids");
+      if (error === undefined) {
+        assert.deepEqual(await checkRootKeys(keys, subtle), entry.ids, JSON.stringify(entry));
+      } else {
+        await assert.rejects(
+          checkRootKeys(keys, subtle),
           (e: unknown) => e instanceof Error && e.message === error,
           JSON.stringify(entry),
         );

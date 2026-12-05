@@ -811,4 +811,48 @@ describe("root keys given with their ML-DSA-65 key", () => {
       });
     }
   });
+
+  // A key names its root, and a root given as its Ed25519 key alone
+  // takes keys signed with Ed25519 alone, which a quantum computer
+  // signs for any name, whatever the other entries require. So the
+  // list of an app gives every root key with its ML-DSA-65 key, or
+  // none.
+  test("are given so in every entry of a list, or in none", async () => {
+    const rfc = "MCowBQYDK2VwAyEAGb9ECWmEzf6FQbrBZ9w7lshQhqowtrbLDFw4rXAxZuE=";
+    const y3 = "MCowBQYDK2VwAyEAAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    const onlySome = (without: string[]) =>
+      `Only some root keys of the list have a post-quantum key: under the others (${without.join(", ")}) a quantum computer signs supporter keys for the whole app`;
+    for (const subtle of [undefined, null]) {
+      const id = await rootKeyId(hybrid, subtle);
+      const rfcId = await rootKeyId(rfc, subtle);
+      const y3Id = await rootKeyId(y3, subtle);
+      // Every one with it, or none.
+      assert.deepEqual(await checkRootKeys([hybrid], subtle), [id]);
+      assert.deepEqual(await checkRootKeys([ed25519, rfc, y3], subtle), [id, rfcId, y3Id]);
+      // Only some: the others are named, in the order of the list,
+      // wherever the ones with it stand.
+      const lists: [string[], string[]][] = [
+        [[hybrid, rfc], [rfcId]],
+        [[rfc, hybrid], [rfcId]],
+        [[y3, hybrid, rfc], [y3Id, rfcId]],
+      ];
+      for (const [rootKeys, without] of lists) {
+        await assert.rejects(checkRootKeys(rootKeys, subtle), { message: onlySome(without) });
+      }
+      // What is wrong with an entry itself is said first: a root key
+      // given both ways is listed twice,
+      await assert.rejects(checkRootKeys([hybrid, rfc, ed25519], subtle), {
+        message: `The root key ${id} is listed twice`,
+      });
+      // an entry is no key, wherever it stands,
+      await assert.rejects(checkRootKeys([rfc, hybrid, "MCowBQYDK2VwAyEA"], subtle), {
+        message:
+          "The root key at position 3 is not valid | The root key is not the SPKI DER of an Ed25519 key",
+      });
+      // or the test root of the fixture.
+      await assert.rejects(checkRootKeys([hybrid, ROOT], subtle), {
+        message: `The root key ${fixture.ROOT_KID} is the test root of the fixture, which is public: a release never trusts it`,
+      });
+    }
+  });
 });
