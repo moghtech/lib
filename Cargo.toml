@@ -23,7 +23,7 @@ mogh_auth_server = "12.2.0"
 
 # MOGH
 mogh_cache = "3.0.0"
-mogh_config = "5.1.1"
+mogh_config = "5.2.0"
 mogh_encryption = "3.1.0"
 mogh_env_parser = "1.1.0"
 mogh_error = "2.0.1"
@@ -39,7 +39,7 @@ mogh_supporter = "7.0.0"
 mogh_validations = "2.0.0"
 
 # CICADA
-cicada_loader = "0.31.1"
+cicada_loader = "0.32.0"
 
 # ASYNC
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "query", "form", "rustls"] }
@@ -82,12 +82,12 @@ rustls-native-certs = "0.8.5"
 
 # AUTH
 webauthn-rs = { version = "0.6.2", features = ["danger-allow-state-serialisation"] }
-webauthn-rs-proto = "0.6.2"
+webauthn-rs-proto = "0.6.3"
 # Disables openidconnect's own reqwest feature to use
 # with the reqwest above, which uses the system store for certs.
 openidconnect = { version = "4.1.0", default-features = false, features = ["accept-rfc3339-timestamps"] }
 # Only to mint test tokens, openidconnect uses it for token timestamps.
-chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 jsonwebtoken = { version = "12.0.0", features = ["aws_lc_rs"] }
 totp-rs = { version = "6.0.0", features = ["qr", "serde"] }
 bcrypt = "0.19.3"
