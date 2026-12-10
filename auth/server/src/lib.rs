@@ -2143,19 +2143,26 @@ pub trait AuthImpl: Send + Sync + 'static {
   /// of the app share.
   ///
   /// [replay::SeenSignatures] is such a store for an app running one
-  /// instance (in its memory: a replay reaching another instance, or
-  /// arriving right after a restart, isn't refused). It reads the
-  /// window from this impl's own tolerance and body timeout:
+  /// instance (in its memory: a replay reaching another instance
+  /// isn't refused). Started when the app starts
+  /// ([replay::SeenSignatures::start]), it refuses what was signed
+  /// before, so a request accepted before a restart isn't accepted
+  /// after it. It reads the window from this impl's own tolerance
+  /// and body timeout:
   ///
   /// ```ignore
+  /// static SEEN: SeenSignatures = SeenSignatures::new();
+  ///
   /// fn accept_signed_request(
   ///   &self,
   ///   accepted: AcceptedSignature,
   /// ) -> DynFuture<mogh_error::Result<()>> {
-  ///   static SEEN: SeenSignatures = SeenSignatures::new();
   ///   let res = SEEN.accept_once(self, &accepted);
   ///   Box::pin(async move { res })
   /// }
+  ///
+  /// // At startup, before serving:
+  /// SEEN.start();
   /// ```
   fn accept_signed_request(
     &self,

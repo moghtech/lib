@@ -1,21 +1,28 @@
 //! Refusing a signed request the second time it arrives:
 //! [SeenSignatures], the store an app's
-//! [AuthImpl::accept_signed_request] remembers signed requests in,
-//! and [check_timestamp_tolerance], the bound on the tolerance it is
-//! meant for. The auth server doesn't call either by itself: the
-//! default hook accepts every request, an app opts in from its own.
+//! [AuthImpl::accept_signed_request] remembers signed requests in
+//! (started when the app starts, [SeenSignatures::start]), and
+//! [check_timestamp_tolerance], the bound on the tolerance it is
+//! meant for. The auth server doesn't call any of them by itself:
+//! the default hook accepts every request, an app opts in from its
+//! own.
 //!
 //! ```ignore
 //! use mogh_auth_server::replay::SeenSignatures;
+//!
+//! /// The signed requests this process accepted.
+//! static SEEN: SeenSignatures = SeenSignatures::new();
 //!
 //! fn accept_signed_request(
 //!   &self,
 //!   accepted: AcceptedSignature,
 //! ) -> DynFuture<mogh_error::Result<()>> {
-//!   static SEEN: SeenSignatures = SeenSignatures::new();
 //!   let res = SEEN.accept_once(self, &accepted);
 //!   Box::pin(async move { res })
 //! }
+//!
+//! // At startup, before serving:
+//! SEEN.start();
 //! ```
 //!
 //! A request signature covers the host, method, path and query,
@@ -61,13 +68,19 @@
 //! once a second): its size follows the rate of signed requests the
 //! app accepts, times the window. Hence [MAX_TIMESTAMP_TOLERANCE_MS].
 //!
-//! The store is the memory of one process. Behind a load balancer
-//! spreading requests over several instances of the app (or right
-//! after a restart) a replay can land where the request wasn't
-//! seen: TLS stays the primary protection. An app which runs
-//! several instances and wants every replay refused keeps the
-//! requests in a store they share instead, as
-//! [AuthImpl::accept_signed_request] describes.
+//! The store is the memory of one process, which starts empty: a
+//! request the previous process accepted right before a restart
+//! would be accepted again, while its headers still arrive within
+//! the tolerance of its timestamp. [SeenSignatures::start] closes
+//! that: from the start of the app on, the store refuses every
+//! request signed before it (as a time refused, so a client signs
+//! anew). Behind a load balancer spreading requests over several
+//! instances of the app, or while an update runs the new instance
+//! next to the old one, a replay can still land where the request
+//! wasn't seen, within the tolerance: TLS stays the primary
+//! protection. An app which runs several instances and wants every
+//! replay refused keeps the requests in a store they share instead,
+//! as [AuthImpl::accept_signed_request] describes.
 
 use std::{
   collections::BTreeMap,
@@ -85,7 +98,8 @@ use crate::{AcceptedSignature, AuthImpl};
 /// The largest [AuthImpl::signing_key_timestamp_tolerance_ms]
 /// [check_timestamp_tolerance] lets an app start with: the tolerance
 /// is the replay window of a captured request where [SeenSignatures]
-/// didn't see it (another instance, a restart) as much as the clock
+/// didn't see it (another instance, or a restart when the store
+/// isn't started, [SeenSignatures::start]) as much as the clock
 /// difference it allows, and the store keeps every request for
 /// it. A minute is plenty for any clock NTP keeps.
 pub const MAX_TIMESTAMP_TOLERANCE_MS: u64 = 60_000;
@@ -124,8 +138,9 @@ pub fn check_timestamp_tolerance<I: AuthImpl + ?Sized>(
 
 /// The signed requests an app accepted, each until it can't be
 /// accepted any more: see the [module docs](self). One per app, in
-/// a static, checked from its [AuthImpl::accept_signed_request]
-/// with [Self::accept_once].
+/// a static, started when the app starts ([Self::start]) and
+/// checked from its [AuthImpl::accept_signed_request] with
+/// [Self::accept_once].
 pub struct SeenSignatures {
   seen: Mutex<Seen>,
 }
@@ -136,6 +151,9 @@ struct Seen {
   /// (unix ms).
   requests: BTreeMap<[u8; 32], i64>,
   last_prune: i64,
+  /// The earliest timestamp accepted (unix ms): when the app
+  /// started ([SeenSignatures::start]), [i64::MIN] until then.
+  started: i64,
 }
 
 impl Default for SeenSignatures {
@@ -145,14 +163,43 @@ impl Default for SeenSignatures {
 }
 
 impl SeenSignatures {
-  /// An empty store, for a `static`.
+  /// An empty store, for a `static`. It refuses no request for being
+  /// signed before the app started until [Self::start].
   pub const fn new() -> SeenSignatures {
     SeenSignatures {
       seen: Mutex::new(Seen {
         requests: BTreeMap::new(),
         last_prune: 0,
+        started: i64::MIN,
       }),
     }
+  }
+
+  /// Refuses, from now on, every request signed before now: the
+  /// ones a previous process of the app may have accepted, which
+  /// this store, empty in a new process, never saw. For the app's
+  /// startup, before it serves requests (next to
+  /// [check_timestamp_tolerance]). A request signed before and
+  /// arriving after is refused as a time refused
+  /// ([SIGNED_AT_ANOTHER_TIME], uncounted by the rate limiter: it
+  /// verified, no guess), so a client signs it anew. A client whose
+  /// clock runs behind the app's (within the tolerance) has its
+  /// requests refused so until the app has run that long.
+  ///
+  /// A request the previous process accepted can then come back
+  /// only with a timestamp after the start: from a client whose
+  /// clock ran ahead of the app's by more than the time from that
+  /// request to the start. Started again, the later start counts.
+  /// The app's clock set back after the start moves the start back
+  /// to what it reads.
+  pub fn start(&self) {
+    self.start_at(now_ms());
+  }
+
+  fn start_at(&self, now: i64) {
+    let mut seen =
+      self.seen.lock().unwrap_or_else(|e| e.into_inner());
+    seen.started = seen.started.max(now);
   }
 
   /// Remembers the `accepted` request, by its
@@ -161,9 +208,10 @@ impl SeenSignatures {
   /// [SIGNED_AT_ANOTHER_TIME] if it completed longer than the window
   /// of `auth` (its [AuthImpl::signing_key_timestamp_tolerance_ms]
   /// plus its [AuthImpl::signed_request_body_timeout]) after its
-  /// timestamp: the auth server checked the timestamp before the
-  /// body arrived, not now. Checks and remembers in one step, so of
-  /// two copies arriving together one is refused.
+  /// timestamp (the auth server checked the timestamp before the
+  /// body arrived, not now), or was signed before the store started
+  /// ([Self::start]). Checks and remembers in one step, so of two
+  /// copies arriving together one is refused.
   pub fn accept_once<I: AuthImpl + ?Sized>(
     &self,
     auth: &I,
@@ -199,6 +247,20 @@ impl SeenSignatures {
       .saturating_add(EVICTION_SLACK_MS);
     let mut seen =
       self.seen.lock().unwrap_or_else(|e| e.into_inner());
+    // A clock set back since the start (NTP correcting one which ran
+    // ahead when the app started): the start was no later than now
+    // as this clock reads it. Kept, it would refuse every request
+    // until the clock caught up with it.
+    if now < seen.started {
+      seen.started = now;
+    }
+    // Signed before the app started: the previous process may have
+    // accepted it, and this one never saw it.
+    if timestamp < seen.started {
+      return Err(signed_before_the_start(
+        seen.started.saturating_sub(timestamp),
+      ));
+    }
     // Measured either way, so a clock set back doesn't hold the
     // pruning off until it caught up again.
     if seen.requests.len() > PRUNE_ABOVE
@@ -244,12 +306,29 @@ fn window_ms<I: AuthImpl + ?Sized>(auth: &I) -> i64 {
 /// than any is accepted (its body took too long). It is the time
 /// which is refused, not the key: said as the auth server says it
 /// of a timestamp outside its tolerance, so a client signs anew
-/// rather than take its key for one the app doesn't know.
+/// rather than take its key for one the app doesn't know. And
+/// uncounted by the rate limiter, as that one is: the signature
+/// verified, no guess would change it.
 fn signed_too_long_ago(age_ms: i64) -> mogh_error::Error {
   anyhow!(
     "{SIGNED_AT_ANOTHER_TIME}: the request completed {age_ms}ms after its X-API-TIMESTAMP"
   )
   .status_code(StatusCode::UNAUTHORIZED)
+  .uncounted()
+}
+
+/// A request which verified, signed before the app started
+/// ([SeenSignatures::start]): one a previous process may have
+/// accepted. Said as a time refused, and uncounted, as
+/// [signed_too_long_ago]: a client which signed it before a restart
+/// (or whose clock runs behind) signs anew, and doesn't use up its
+/// attempts doing so.
+fn signed_before_the_start(early_ms: i64) -> mogh_error::Error {
+  anyhow!(
+    "{SIGNED_AT_ANOTHER_TIME}: the request was signed {early_ms}ms before this server started"
+  )
+  .status_code(StatusCode::UNAUTHORIZED)
+  .uncounted()
 }
 
 #[cfg(test)]
@@ -355,6 +434,8 @@ mod tests {
       .unwrap_err();
     assert_eq!(err.status, StatusCode::UNAUTHORIZED);
     assert_eq!(err.error.to_string(), "Invalid client credentials");
+    // A replay counts against the rate limiter.
+    assert!(!err.is_uncounted());
     // Still remembered up to the window plus the slack.
     assert!(
       seen.accept_at(&request, now, now + WINDOW, WINDOW).is_err()
@@ -458,6 +539,8 @@ mod tests {
       .accept_at(&late, timestamp, timestamp + WINDOW + 1, WINDOW)
       .unwrap_err();
     assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    // Not a guess: uncounted by the rate limiter.
+    assert!(err.is_uncounted());
     assert!(
       err.error.to_string().starts_with(SIGNED_AT_ANOTHER_TIME),
       "{:#}",
@@ -489,6 +572,119 @@ mod tests {
         .accept_at(&request, now + 900, now + 900 + WINDOW, WINDOW)
         .is_err()
     );
+  }
+
+  /// A restart: the store of the new process is empty, so a request
+  /// the previous process accepted is accepted again while its
+  /// headers still arrive within the tolerance. A started store
+  /// refuses every request signed before its start, said as a time
+  /// refused (the client signs anew), and remembers none of them.
+  /// One signed from the start on is accepted, once. The limit: a
+  /// client whose clock ran ahead of the server's by more than the
+  /// restart took signed its request after the start.
+  #[test]
+  fn requests_signed_before_the_start_are_refused() {
+    let t0 = 1_758_800_000_000;
+    // The previous process accepted it, and restarted 300ms later.
+    let before = request();
+    SeenSignatures::new()
+      .accept_at(&before, t0, t0, WINDOW)
+      .unwrap();
+    // A new store which isn't started takes it again.
+    SeenSignatures::new()
+      .accept_at(&before, t0, t0 + 800, WINDOW)
+      .unwrap();
+    let restarted = SeenSignatures::new();
+    restarted.start_at(t0 + 300);
+    let err = restarted
+      .accept_at(&before, t0, t0 + 800, WINDOW)
+      .unwrap_err();
+    assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    // Not a guess: a client signing anew uses up no attempt.
+    assert!(err.is_uncounted());
+    let message = err.error.to_string();
+    assert!(
+      message.starts_with(SIGNED_AT_ANOTHER_TIME)
+        && message.contains("signed 300ms before"),
+      "{message}"
+    );
+    assert!(restarted.seen.lock().unwrap().requests.is_empty());
+    // Signed from the start on: accepted, once.
+    let fresh = request();
+    restarted
+      .accept_at(&fresh, t0 + 300, t0 + 800, WINDOW)
+      .unwrap();
+    let err = restarted
+      .accept_at(&fresh, t0 + 300, t0 + 900, WINDOW)
+      .unwrap_err();
+    assert_eq!(err.error.to_string(), "Invalid client credentials");
+    // The limit: signed by a clock 500ms ahead, after the start.
+    let ahead = request();
+    SeenSignatures::new()
+      .accept_at(&ahead, t0 + 500, t0, WINDOW)
+      .unwrap();
+    restarted
+      .accept_at(&ahead, t0 + 500, t0 + 800, WINDOW)
+      .unwrap();
+    // Started again: the later start counts, an earlier one doesn't
+    // move it back.
+    restarted.start_at(t0 + 1_000);
+    restarted.start_at(t0);
+    assert!(
+      restarted
+        .accept_at(&request(), t0 + 999, t0 + 1_100, WINDOW)
+        .is_err()
+    );
+    restarted
+      .accept_at(&request(), t0 + 1_000, t0 + 1_100, WINDOW)
+      .unwrap();
+  }
+
+  /// The clock set back after the start (NTP correcting one which ran
+  /// ahead when the app started): the start moves back to what the
+  /// clock reads, instead of refusing every request until the clock
+  /// caught up with it. A request signed before that is still
+  /// refused.
+  #[test]
+  fn a_clock_set_back_moves_the_start_back() {
+    let t0 = 1_758_800_000_000;
+    let seen = SeenSignatures::new();
+    // Started on a clock an hour ahead, set back since.
+    seen.start_at(t0 + 3_600_000);
+    // In flight while the clock was set back: refused for its time.
+    let err =
+      seen.accept_at(&request(), t0 - 20, t0, WINDOW).unwrap_err();
+    assert!(
+      err.error.to_string().starts_with(SIGNED_AT_ANOTHER_TIME),
+      "{:#}",
+      err.error
+    );
+    // Signed from then on: accepted, not an hour later.
+    seen.accept_at(&request(), t0 + 5, t0 + 20, WINDOW).unwrap();
+    // Before the start as it moved: still refused.
+    assert!(
+      seen.accept_at(&request(), t0 - 1, t0 + 30, WINDOW).is_err()
+    );
+  }
+
+  /// [SeenSignatures::start] starts the store when it is called:
+  /// through the hook's [SeenSignatures::accept_once], a request
+  /// signed before is refused for its time, one signed after
+  /// accepted.
+  #[test]
+  fn the_store_starts_when_started() {
+    let auth = ReplayGuarded::DEFAULTS;
+    let seen = SeenSignatures::new();
+    let before = accepted(now_ms() - 100);
+    seen.start();
+    let err = seen.accept_once(&auth, &before).unwrap_err();
+    assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    assert!(
+      err.error.to_string().starts_with(SIGNED_AT_ANOTHER_TIME),
+      "{:#}",
+      err.error
+    );
+    seen.accept_once(&auth, &accepted(now_ms())).unwrap();
   }
 
   /// Requests are kept to their deadline: past [PRUNE_ABOVE] of

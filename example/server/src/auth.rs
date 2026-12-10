@@ -145,6 +145,12 @@ async fn get_user(user_id: &str) -> mogh_error::Result<DbUser> {
 
 pub struct ExampleAuthImpl;
 
+/// The signed requests this process accepted
+/// ([ExampleAuthImpl]'s `accept_signed_request`), started in `main`
+/// before the server is: a request signed before, which the previous
+/// process may have accepted, is refused for its time.
+pub static SEEN_SIGNATURES: SeenSignatures = SeenSignatures::new();
+
 impl AuthImpl for ExampleAuthImpl {
   fn new() -> Self {
     Self
@@ -915,15 +921,14 @@ impl AuthImpl for ExampleAuthImpl {
   /// every signed request, on the app's apis, the auth management
   /// api and the supporter api alike, and enrolls the signing key of
   /// a request this accepted (`pin_signing_key_post_quantum`). In
-  /// memory, as the example runs one instance: the store keeps each
-  /// request for the tolerance plus the body timeout of this impl
-  /// (the defaults, 1 s + 30 s).
+  /// memory, as the example runs one instance: the store
+  /// ([SEEN_SIGNATURES]) keeps each request for the tolerance plus
+  /// the body timeout of this impl (the defaults, 1 s + 30 s).
   fn accept_signed_request(
     &self,
     accepted: AcceptedSignature,
   ) -> DynFuture<mogh_error::Result<()>> {
-    static SEEN: SeenSignatures = SeenSignatures::new();
-    let res = SEEN.accept_once(self, &accepted);
+    let res = SEEN_SIGNATURES.accept_once(self, &accepted);
     Box::pin(async move { res })
   }
 

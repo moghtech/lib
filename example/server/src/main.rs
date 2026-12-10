@@ -38,14 +38,18 @@ async fn app() -> anyhow::Result<()> {
     .context("Invalid 'host' / 'extra_hosts' config")?;
   info!("Signed Request Hosts: {signed_request_hosts:?}");
   // The replay store keeps every signature for the timestamp
-  // tolerance (plus the body timeout), which is also how long a
-  // captured request can be replayed after a restart: at most a
-  // minute. The example keeps the default second, an app which
-  // configures it names its config key here.
+  // tolerance (plus the body timeout): at most a minute. The example
+  // keeps the default second, an app which configures it names its
+  // config key here.
   mogh_auth_server::replay::check_timestamp_tolerance(
     &auth::ExampleAuthImpl,
   )
   .context("Invalid signed request timestamp tolerance")?;
+  // Before serving: a request signed before this process started
+  // (one the previous process may have accepted, which the empty
+  // store never saw) is refused for its time, and its client signs
+  // anew.
+  auth::SEEN_SIGNATURES.start();
 
   db::init().await?;
   // Fails here if the encryption key is invalid.

@@ -1202,27 +1202,37 @@ sign the path the server receives: `signed_request_headers` takes the host
   refuses a request it has seen (`401 Invalid client credentials`) and one
   which only
   gets there past that window (`401` `SIGNED_AT_ANOTHER_TIME`: the client
-  signs anew). A replay reaching another instance, or arriving right after a
-  restart, isn't refused: TLS stays the primary protection. Its size follows
-  the signed requests accepted per window, so `check_timestamp_tolerance`
+  signs anew). The store of a new process is empty: `SeenSignatures::start`,
+  called when the app starts, refuses every request signed before (`401`
+  `SIGNED_AT_ANOTHER_TIME`, the client signs anew), so a request accepted
+  before a restart isn't accepted after it. Without it one is, while its
+  headers still arrive within the tolerance. A client whose clock runs
+  behind the app's is refused so for that long after the start. The time
+  refusals of the store are uncounted by the rate limiter (the signature
+  verified: no guess), a replay counts. A replay reaching another
+  instance (also while an update runs the new one next to the old one)
+  isn't refused: TLS stays the primary protection. Its size follows the
+  signed requests accepted per window, so `check_timestamp_tolerance`
   refuses a tolerance over a minute (`MAX_TIMESTAMP_TOLERANCE_MS`) when the
   app starts. The default hook stays "accept": the app opts in.
 
   ```rust
   use mogh_auth_server::replay::SeenSignatures;
 
+  static SEEN: SeenSignatures = SeenSignatures::new();
+
   fn accept_signed_request(
     &self,
     accepted: AcceptedSignature,
   ) -> DynFuture<mogh_error::Result<()>> {
-    static SEEN: SeenSignatures = SeenSignatures::new();
     let res = SEEN.accept_once(self, &accepted);
     Box::pin(async move { res })
   }
 
-  // At startup:
+  // At startup, before serving:
   mogh_auth_server::replay::check_timestamp_tolerance(&MyAuthImpl)
     .context("Invalid 'signed_request_timestamp_tolerance_ms' config")?;
+  SEEN.start();
   ```
 
   Several instances keep the requests in a store they share instead:
