@@ -572,9 +572,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.13.0"
+version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53b4e5299ae8fd0d9e848f3efafd5b4feed729b8c731df9d62375cb1efdc3f4e"
+checksum = "e2c83b047f9bcb5587644e37662f4d130495e397921920a78a9f7508bb9f9fc9"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -636,9 +636,9 @@ dependencies = [
 
 [[package]]
 name = "cicada_client"
-version = "0.32.0"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f396799e4d08cca54eba49586486fe5c352ab98529f86c196fb3c68b1134d21"
+checksum = "a0858f18cc8fc326f7573431f80269a7390a202fd7f2d1b8c4bcc07e6c1cbaeb"
 dependencies = [
  "async_timing_util",
  "chrono",
@@ -667,9 +667,9 @@ dependencies = [
 
 [[package]]
 name = "cicada_loader"
-version = "0.32.0"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e45154bbc3618680bd4700b9ec57027218c7aa73de7d885aee781684c52de7d"
+checksum = "e4c2ac3d33bcc3b885ecff7ead43ea54afe3ee74bd68f0ae85bb03b87e5c6b00"
 dependencies = [
  "anyhow",
  "cicada_client",
@@ -1406,7 +1406,7 @@ dependencies = [
  "mogh_auth_client",
  "mogh_auth_server",
  "mogh_cache",
- "mogh_config",
+ "mogh_config 5.2.0",
  "mogh_encryption",
  "mogh_error",
  "mogh_logger",
@@ -1465,9 +1465,9 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.17"
+version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
+checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "flagset"
@@ -2579,6 +2579,25 @@ dependencies = [
 [[package]]
 name = "mogh_config"
 version = "5.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ea2c68702cb2fb4e7238e28ff89b78e054e919628938b63163e5c9c5cbcc368"
+dependencies = [
+ "colored",
+ "indexmap 2.14.2",
+ "mogh_env_parser",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "serde_yaml_ng",
+ "thiserror 2.0.21",
+ "toml",
+ "wildcard",
+]
+
+[[package]]
+name = "mogh_config"
+version = "6.0.0"
 dependencies = [
  "cicada_loader",
  "colored",
