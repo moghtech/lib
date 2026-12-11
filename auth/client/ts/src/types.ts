@@ -826,6 +826,22 @@ export interface OidcConfig {
 	 */
 	client_secret?: string;
 	/**
+	 * Authenticate to the provider with a client assertion
+	 * instead of a client secret (RFC 7523): the path of a file
+	 * on the app server containing a JWT the provider trusts as
+	 * proof of the client's identity (a federated credential).
+	 * 
+	 * The file is read again on every login, as these tokens are
+	 * short lived and rotated in place, eg. the service account
+	 * token Kubernetes projects into a pod. With Azure (AKS)
+	 * Workload Identity, this is the path in the
+	 * `AZURE_FEDERATED_TOKEN_FILE` environment variable.
+	 * 
+	 * When set, the client secret is not sent.
+	 * Cannot be set over the management api.
+	 */
+	client_assertion_file?: string;
+	/**
 	 * Use the full email for usernames.
 	 * Otherwise, the @address will be stripped,
 	 * making usernames more concise.
