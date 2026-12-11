@@ -1406,7 +1406,7 @@ dependencies = [
  "mogh_auth_client",
  "mogh_auth_server",
  "mogh_cache",
- "mogh_config 5.2.0",
+ "mogh_config",
  "mogh_encryption",
  "mogh_error",
  "mogh_logger",
@@ -2574,25 +2574,6 @@ version = "3.0.0"
 dependencies = [
  "anyhow",
  "tokio",
-]
-
-[[package]]
-name = "mogh_config"
-version = "5.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ea2c68702cb2fb4e7238e28ff89b78e054e919628938b63163e5c9c5cbcc368"
-dependencies = [
- "colored",
- "indexmap 2.14.2",
- "mogh_env_parser",
- "regex",
- "serde",
- "serde_json",
- "serde_path_to_error",
- "serde_yaml_ng",
- "thiserror 2.0.21",
- "toml",
- "wildcard",
 ]
 
 [[package]]

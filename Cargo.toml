@@ -23,7 +23,7 @@ mogh_auth_server = "12.2.0"
 
 # MOGH
 mogh_cache = "3.0.0"
-mogh_config = "5.2.0"
+mogh_config = "6.0.0"
 mogh_encryption = "3.1.0"
 mogh_env_parser = "1.1.0"
 mogh_error = "2.0.1"
