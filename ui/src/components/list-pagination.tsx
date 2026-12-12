@@ -13,6 +13,10 @@ export interface ListPaginationProps extends Omit<
 
 /**
  * Pagination controls for list calls.
+ *
+ * List calls carry no total, so only the current page number sits
+ * between the arrows: a strip of page numbers would grow with each
+ * page visited, moving the next arrow along under the pointer.
  */
 export function ListPagination({
   page,
@@ -29,10 +33,12 @@ export function ListPagination({
       onChange={(page) => setPage(page - 1)}
       {...props}
     >
-      <Group gap="0.2rem" justify="center">
+      <Group gap="0.2rem" justify="center" wrap="nowrap">
         <Pagination.First aria-label="First page" />
         <Pagination.Previous aria-label="Previous page" />
-        <Pagination.Items />
+        <Pagination.Control active aria-current="page">
+          {page + 1}
+        </Pagination.Control>
         <Pagination.Next aria-label="Next page" />
       </Group>
     </Pagination.Root>
