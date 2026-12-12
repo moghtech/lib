@@ -388,7 +388,9 @@ impl OidcProvider {
         Nonce::new_random,
       )
       .set_pkce_challenge(pkce_challenge)
-      .add_scope(Scope::new("openid".to_string()))
+      // `openid` is already requested by the client itself,
+      // adding it again would send it twice, which strict
+      // providers refuse as a malformed request.
       .add_scope(Scope::new("profile".to_string()))
       .add_scope(Scope::new("email".to_string()))
       .add_scopes(
@@ -1751,5 +1753,19 @@ mod tests {
         .unwrap_err();
       assert_eq!(err.status, StatusCode::UNAUTHORIZED);
     }
+  }
+
+  #[test]
+  fn test_authorize_url_requests_each_scope_once() {
+    let provider = exchange_provider(&config(&[], &[]));
+    let (challenge, _verifier) =
+      PkceCodeChallenge::new_random_sha256();
+    let (url, _, _) = provider.authorize_url(challenge);
+    let scope = url
+      .query_pairs()
+      .find(|(key, _)| key == "scope")
+      .map(|(_, value)| value.into_owned())
+      .unwrap();
+    assert_eq!(scope, "openid profile email");
   }
 }
